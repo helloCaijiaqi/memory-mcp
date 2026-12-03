@@ -425,6 +425,27 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
       }
       return ensureGatewayHandler(config).handle({ path, headers, rawBody });
     },
+
+    /**
+     * /v1/bootstrap（2026-11-29，免认证——鸡生蛋：调用方拿 secret 前无法签名）。
+     * memory-preset DSH 插件启动时拉取连接配置：toolCallPath / adapterId /
+     * secret——gateway.json 单源，热加载自动跟随（rolecard-mcp 同款契约）。
+     * 安全边界 = http-api 回环守卫；secret 明文经环回吐出与 gateway.json
+     * 落盘同级（单用户主机本地可信模型）。
+     */
+    async bootstrap() {
+      const { config, error } = gatewayWatcher.current();
+      if (!config) {
+        return {
+          status: 503,
+          body: { error: `网关接入未生效（${error ?? '未找到 gateway.json'}），bootstrap 不可用` },
+        };
+      }
+      return {
+        status: 200,
+        body: { v: 1, toolCallPath: '/v1/tools/call', adapterId: config.id, secret: config.secret },
+      };
+    },
   };
 
   const initialGateway = gatewayWatcher.current();

@@ -7,8 +7,8 @@
 //   wx:room:xxxxx       未来的微信群
 // 映射规则不进本服务，这样新平台接入时不用改这里。
 
-const PLATFORM_RE = /^[a-z][a-z0-9_-]{0,31}$/;
-const SCOPE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const PLATFORM_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const SCOPE_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
 export const MAX_SESSION_ID_LENGTH = 200;
 export const MAX_RAW_ID_LENGTH = 128;
@@ -53,12 +53,15 @@ export function normalizeSessionId(raw) {
   }
   if (consumerId !== null) {
     // consumerId 段复用 scope 词法（登记 hash id `svc-xxxx` 天然满足）。
+    // 上限 64（2026-11-29）：wx 消费端登记 id 是 secrets-gen 默认长 hash
+    // （svc-<32hex> = 36 字符），32 上限把它拒了——wx 全部记忆/媒体请求
+    // E_ACTION 失败（qq 短 id 无感）。放宽是存量数据的超集，无迁移风险。
     if (!SCOPE_RE.test(consumerId)) {
-      throw new SessionIdError(`consumerId 段不合法（仅允许字母开头 + 字母数字_-，最长 32）：${consumerId}`);
+      throw new SessionIdError(`consumerId 段不合法（仅允许字母开头 + 字母数字_-，最长 64）：${consumerId}`);
     }
   }
   if (!SCOPE_RE.test(lowerScope)) {
-    throw new SessionIdError(`scope 段不合法（仅允许字母开头 + 字母数字_-，最长 32）：${scope}`);
+    throw new SessionIdError(`scope 段不合法（仅允许字母开头 + 字母数字_-，最长 64）：${scope}`);
   }
   if (!id) throw new SessionIdError('id 段不能为空');
   if (id.length > MAX_RAW_ID_LENGTH) {

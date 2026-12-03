@@ -192,6 +192,17 @@ export function createHttpApi({
         return;
       }
       const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      // /v1/bootstrap（2026-11-29）：免认证连接自描述（memory-preset DSH 插件用）——
+      // 必须在验签/令牌分支之前（调用方拿 secret 前无法签名）；回环守卫已在上层。
+      if (gateway && path === '/v1/bootstrap') {
+        if (req.method !== 'GET') {
+          json(res, 405, { error: `不支持的方法：${req.method}` });
+          return;
+        }
+        const { status, body } = await gateway.bootstrap();
+        json(res, status, body);
+        return;
+      }
       // 网关 V2 端点：验签要原始 body，所以先于通用 readBody 分支（不走 x-mcp-token 通道）。
       // /v1/tools（GET 只读清单，空 body 签名）与 /v1/tools/call（POST 调用信封）共用验签通道。
       if (gateway && (path === '/v1/tools/call' || path === '/v1/tools')) {
