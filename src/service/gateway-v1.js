@@ -119,22 +119,22 @@ function requireText(value, field, max = 256) {
  * @param {object} [deps.media] 多媒体记忆层服务（chat_media_* 工具面）
  * @param {Function} [deps.logger]
  */
-// 媒体指引（媒体管道 v3）：**文案归 memory-mcp 维护**（谁提供工具给 DSH 用，预设归谁
-// 管）——经 chat_memory_get prefix 每轮动态下发，格式变更免同步静态 preset。
+// 媒体规范预设段（媒体管道 v5，2026-11-29 system 层归位）：**文案归 memory-mcp
+// 维护**——「谁的兵谁带」。经 memory-preset DSH 插件（dsh-plugin/，仿 rolecard
+// persona 同款架构）在 system-prompt/assemble waterfall 拉取（chat_media_preset），
+// 注入为独立 **system section**——与平台 preset（qq-chat/wx-chat persona）合并
+// 后同层常驻，不随对话上下文稀释。不再走 chat_memory_get 管线注入（turn prompt
+// 消息层会随上下文冲淡，v4 的 static once 是过渡方案）。单工具用法（search 选图/
+// voice emotion/favorite 清退/describe source）已下沉到各自工具 description。
 const MEDIA_GUIDANCE_SECTION = {
-  name: '媒体指引',
-  text: [
-    '【媒体占位符语义】消息与记忆文本里的 [图片|ma_xxx] / [语音|…] / [视频|…] / [文件|…] / [表情|…] 是媒体内容占位符（ma_xxx 是媒体资产 id）：',
-    '- 它只代表一张图/一段语音等媒体内容，不是消息 id——绝不要把它当 replyToMessageId 等消息标识使用；',
-    '- 想看图的内容：调用 chat_image_describe（vision 模型解析图片返回描述，仅支持图片；语音由后台队列自动转写无需调用）；想发图片/表情：先用 chat_media_search 拿候选列表（按语义匹配×使用热度随机采样，从中挑一个），再用 chat_image_send 发送；发语音用 chat_voice_send，发文件用 chat_file_send；',
-    '- 发语音：chat_voice_synthesize 的 emotion 按对话语境从该角色的 emotions 集合选择（chat_voice_bank_list 可查）；不传 role 时网关自动按当前人设角色卡匹配音色，无需硬记角色名；',
-    '【感官即自身】这些能力是你身体的一部分，不是外部系统：看图=你的眼睛在看，听语音=你的耳朵在听，发语音=你在开口说话。你的语言里只有「我看见/我没听清/我说个语音给你听」，不存在「解析」「识别队列」「合成任务」「解析完成」这类机械过程——对用户说话时绝不出现它们。',
-    '- 【先听完/看完再回话（硬规则）】收到语音/图片但还没看到内容时，先等结果：语音用 chat_media_get(mediaId, wait=true) 等转写（本地识别几秒就绪）；图片用 chat_image_describe 等识别。等到了就正常接话。确实还没好（超时）就自然说「稍等，我看一下」结束回合——内容就绪后回复检查会带上，那时自然接上。**绝不回「没听清，再发一次」「看不清，再发一张」**：对方明明说了话/发了图，只是你还没听完看完——「没听清/看不清」只允许在解析确认失败之后说；',
-    '- 开口说话：调用合成后就像在酝酿开口，说完了（ready）直接发出来；等待期间正常回话即可。角色语境下自然的「等等，我说个语音」可以说，但「正在合成语音，请稍等」这种进度汇报永远不要说；',
-    '- mediaId / status / 队列 / seq 是系统内部词汇，只允许出现在工具参数里，永不允许出现在你对用户说的话里。识别结果不满意时换种方式重新看/听（chat_image_describe 支持 source/refresh），或用 chat_media_note 直接修正——对外只呈现最终认知。',
-    '- 收藏豁免清退：媒体默认按窗口清退（图片 30 天、收到的语音 3 天、发出的语音 7 天），清退后占位符固化为 [类型|内容已清退|描述]（所说/所示内容保留在记忆文本里）；用户明确表示要保留、或语义上值得长期留存的图片/音频，调用 chat_media_favorite 收藏（mediaId 必填，favorite:false 取消）——收藏后文件与记录永久保留；被频繁发送的热门图片会自动收藏。',
-  ].join('\n'),
+  name: '媒体规范',
   priority: 40,
+  text: [
+    '【媒体占位符语义】消息与记忆文本里的 [图片|ma_xxx] / [语音|…] / [视频|…] / [文件|…] / [表情|…] 是媒体内容占位符（ma_xxx 是媒体资产 id）：它只代表媒体内容本身，不是消息 id——绝不要当 replyToMessageId 等消息标识使用；mediaId/status/队列/seq 是系统内部词汇，只允许出现在工具参数里，永不出现在你对用户说的话里。',
+    '【感官即自身】看图=你的眼睛在看，听语音=你的耳朵在听，发语音=你在开口说话。你的语言里只有「我看见/我没听清/我说个语音给你听」，不存在「解析」「识别队列」「合成任务」「解析完成」这类机械过程——对用户说话时绝不出现它们。',
+    '- 【先听完/看完再回话（硬规则）】收到语音/图片但还没看到内容时，先等结果：语音用 chat_media_get(mediaId, wait=true) 等转写（本地识别几秒就绪）；图片用 chat_image_describe 等识别。等到了就正常接话。确实还没好（超时）就自然说「稍等，我看一下」结束回合——内容就绪后回复检查会带上，那时自然接上。**绝不回「没听清，再发一次」「看不清，再发一张」**：对方明明说了话/发了图，只是你还没听完看完——「没听清/看不清」只允许在解析确认失败之后说。',
+    '- 【听语音直接接话】语音消息的回应 = 直接回应内容本身，像面对面听到人说话一样接话。禁止以「【听到了】」「我听到你说……」「你说的是……对吧」等确认语/复述开场——对方知道自己说了什么，复述转写文本是机器行为，不是聊天。转写模糊处就自然地问一句（「刚才那句没听太清，你说的是 xx 吗？」），也不要整段回放。',
+  ].join('\n'),
 };
 
 export function createGatewayV1({
@@ -167,14 +167,22 @@ export function createGatewayV1({
             text: block.text,
             priority: block.kind === 'identity' ? 90 : 50,
           }));
-        // 媒体指引块（谁提供工具谁管预设）：media 已装配即注入，随记忆尾部下发
-        if (media) sections.push({ ...MEDIA_GUIDANCE_SECTION });
+        // 媒体规范不再随此下发（媒体管道 v5）：turn prompt 消息层随上下文冲淡，
+        // 已迁 memory-preset DSH 插件（system 层，经 chat_media_preset 拉取）。
         return { sections, epoch: rendered?.epoch ?? null };
       } catch (error) {
         // 宁放行不误杀：装饰失败等价于「本轮没有记忆段」，网关管线同样 fail-safe。
         log(`chat_memory_get 装饰失败（放行）：${error?.message ?? error}`);
         return { sections: [], epoch: null };
       }
+    },
+
+    // ── 媒体规范预设（媒体管道 v5，memory-preset DSH 插件拉取）────────────────
+    // 无会话依赖（system 装配无回合上下文，rolecard chat_role_render 同款）。
+    // media 未装配时返回空 sections（插件收到空文本跳过注入，不注入占位）。
+    chat_media_preset: async () => {
+      if (!media) return { sections: [] };
+      return { sections: [{ ...MEDIA_GUIDANCE_SECTION }] };
     },
 
     // ── tool 步骤（模型可调 / 网关 session-save 直投）──────────────────────
@@ -479,19 +487,20 @@ export function createGatewayV1({
   // 参考预填值（decorator=可进管线编排；登记文件里最终 role 由操作者确认）。
   const TOOL_MANIFEST = [
     { name: 'chat_memory_get', role: 'decorator', description: '按会话与对话对象渲染长期记忆为管线注入块（identity 高优先级）', inputSchema: { type: 'object' } },
+    { name: 'chat_media_preset', role: 'decorator', description: '媒体规范预设段（memory-preset DSH 插件 system 层拉取；无会话依赖，media 未装配返回空）', inputSchema: { type: 'object' } },
     { name: 'chat_memory_save', role: 'tool', description: '会话缓冲落库：规整消息、窗口哈希幂等、LLM 自动提取摘要/画像/关系', inputSchema: { type: 'object' } },
-    { name: 'chat_memory_recall', role: 'tool', description: '按查询意图检索长期记忆条目（话题/偏好/关系召回）', inputSchema: { type: 'object' } },
-    { name: 'chat_memory_record', role: 'tool', description: '写入单条长期记忆（显式「记住某件事」路径）', inputSchema: { type: 'object' } },
+    { name: 'chat_memory_recall', role: 'tool', description: '检索历史记忆与原始消息。用法：text=话题关键词（如「聚会」「旅行」）；subjectId=可选，按聊天对象过滤（群聊传某人名片/昵称，私聊传对方昵称或QQ号——会自动解析为稳定身份，解析不到按原样处理）。两者可组合：text+subjectId=「某人关于某话题的记忆」；只传 text=全会话检索（返回条目含说话人字段，可自行甄别是谁）；只传 subjectId=该对象的记忆时间线。查某人说过什么、某人的偏好/旧事时务必带上 subjectId', inputSchema: { type: 'object', properties: { text: { type: 'string', description: '话题关键词（必传建议）' }, subjectId: { type: 'string', description: '可选，聊天对象：群名片/昵称/QQ号，按此人过滤记忆与原文' }, kinds: { type: 'array', items: { type: 'string' }, description: '可选，记忆类型过滤' }, limit: { type: 'number', description: '可选，返回条数上限' } } } },
+    { name: 'chat_memory_record', role: 'tool', description: '写入单条长期记忆（显式「记住某件事」路径）', inputSchema: { type: 'object', properties: { content: { type: 'string', description: '记忆内容（一句完整陈述，如「小六喜欢奶茶」）' }, kind: { type: 'string', enum: ['episodic', 'semantic', 'relation', 'emotion'], description: '记忆类型：episodic=事件、semantic=事实/偏好、relation=关系、emotion=情绪' }, subjectId: { type: 'string', description: '可选，关于谁（群名片/昵称/QQ号，自动解析）' }, category: { type: 'string', description: '可选，自定义分类标签' }, importance: { type: 'number', description: '可选，重要度 0-10（越高越难衰减）' } }, required: ['content'] } },
     { name: 'chat_memory_forget', role: 'tool', description: '删除指定的长期记忆条目', inputSchema: { type: 'object' } },
-    { name: 'chat_media_search', role: 'tool', description: '从收藏的媒体（已识别的图片/表情等）按含义检索，返回定量候选列表（语义匹配度×使用热度×随机采样，mediaId+描述+热度）——发送前先用本工具选图，配合网关媒体发送工具使用', inputSchema: { type: 'object' } },
-    { name: 'chat_media_get', role: 'tool', description: '按 mediaId 查询多媒体资产详情（描述/标签/发送凭据）。wait=true 对解析中的资产同步等结果（语音转写/图片识别几秒就绪）——收到语音/图片想等内容就用它。mediaId/status/ref 是内部凭据：只用于工具参数，绝不向用户提及', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, wait: { type: 'boolean', description: 'true=解析中时同步等结果（上限 20s）' }, waitMs: { type: 'number', description: '等待上限毫秒（默认 20000）' } }, required: ['mediaId'] } },
+    { name: 'chat_media_search', role: 'tool', description: '从收藏的媒体（已识别的图片/表情等）按含义检索，返回定量候选列表（语义匹配度×使用热度×随机采样，mediaId+描述+热度）——发送前先用本工具选图，配合网关媒体发送工具使用', inputSchema: { type: 'object', properties: { query: { type: 'string', description: '检索意图（如「搞笑表情」「黄昏天空」）' }, kind: { type: 'string', enum: ['image', 'voice', 'video', 'file'], description: '可选，媒体类型过滤' }, limit: { type: 'number', description: '可选，返回条数上限（默认 5，最大 50）' } } } },
+    { name: 'chat_media_get', role: 'tool', description: '按 mediaId 查询多媒体资产详情（描述/标签/发送凭据）。消息文本里的 [图片|ma_xxx] / [语音|ma_xxx] 占位符中 ma_xxx 即 mediaId。wait=true 对解析中的资产同步等结果（语音转写/图片识别几秒就绪）——收到语音/图片想等内容就用它。mediaId/status/ref 是内部凭据：只用于工具参数，绝不向用户提及', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, wait: { type: 'boolean', description: 'true=解析中时同步等结果（上限 20s）' }, waitMs: { type: 'number', description: '等待上限毫秒（默认 20000）' } }, required: ['mediaId'] } },
     { name: 'chat_media_mark_used', role: 'tool', description: '标记某媒体资产被使用（发送后回写学习信号）', inputSchema: { type: 'object' } },
     { name: 'chat_media_record', role: 'tool', description: '登记多媒体资产（网关实时旁路：hashId→fileRef/url 指导清单，幂等）', inputSchema: { type: 'object' } },
-    { name: 'chat_media_note', role: 'tool', description: '回写媒体认知：对看过的媒体直接修正描述/标签（mediaId 必须已存在）。与 chat_image_describe 换源重识互补：重识=机器换途径再猜，本工具=直接定论', inputSchema: { type: 'object' } },
+    { name: 'chat_media_note', role: 'tool', description: '回写媒体认知：对看过的媒体直接修正描述/标签（mediaId 必须已存在）。与 chat_image_describe 换源重识互补：重识=机器换途径再猜，本工具=直接定论', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$', description: '媒体资产 id（占位符 [图片|ma_xxx] 中的 ma_xxx）' }, desc: { type: 'string', description: '修正后的描述' }, tags: { type: 'array', items: { type: 'string' }, description: '修正后的标签列表' }, textContent: { type: 'string', description: '语音/文字类媒体的转写文本修正' } }, required: ['mediaId'] } },
     { name: 'chat_media_favorite', role: 'tool', description: '收藏/取消收藏媒体：收藏后文件与记录永久保留，豁免定期清退（清退窗口：图片 30 天/语音 3-7 天；懒清退即源文件真缺失时不豁免）。对用户明确表示要保留、或语义上值得长期留存的图片/音频调用；favorite:false 取消', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, favorite: { type: 'boolean', description: 'true=收藏（默认），false=取消' } }, required: ['mediaId'] } },
-    { name: 'chat_image_describe', role: 'tool', description: '用眼睛看图：vision 看图返回描述并回写详情表（仅支持图片；ready 直接返回已看到的描述；超时降级后台继续看）。可选 source 强制换种看法（saucenao=动漫图匹配 / cloudflare|huggingFace=通用照片描述，失败不降级）、refresh 忽略已有认知重新看——是否需要由你根据对话语义自主判断（重看结果覆盖旧认知；可用 chat_vision_sources 查各源就绪与配额）。看的过程是内部机制：对用户只呈现最终「看到了什么」', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, source: { type: 'string', enum: ['saucenao', 'cloudflare', 'huggingFace'], description: '强制仅用该识图源（跳过缓存与降级链）' }, refresh: { type: 'boolean', description: 'true=忽略缓存强制重新识别' } }, required: ['mediaId'] } },
+    { name: 'chat_image_describe', role: 'tool', description: '用眼睛看图：vision 看图返回描述并回写详情表（仅支持图片；ready 直接返回已看到的描述；超时降级后台继续看）。消息文本里的 [图片|ma_xxx] 占位符中 ma_xxx 即本工具的 mediaId。可选 source 强制换种看法（saucenao=动漫图匹配 / cloudflare|huggingFace=通用照片描述，失败不降级）、refresh 忽略已有认知重新看——是否需要由你根据对话语义自主判断（重看结果覆盖旧认知；可用 chat_vision_sources 查各源就绪与配额）。看的过程是内部机制：对用户只呈现最终「看到了什么」', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, source: { type: 'string', enum: ['saucenao', 'cloudflare', 'huggingFace'], description: '强制仅用该识图源（跳过缓存与降级链）' }, refresh: { type: 'boolean', description: 'true=忽略缓存强制重新识别' } }, required: ['mediaId'] } },
     { name: 'chat_vision_sources', role: 'tool', description: '查询可用识图源清单：各源名称、就绪状态、当日配额余量（配合 chat_image_describe 的 source 参数使用）', inputSchema: { type: 'object' } },
-    { name: 'chat_voice_synthesize', role: 'tool', description: '开口说话：把要说的话用克隆音色合成为语音（异步：提交后像在酝酿开口，约半分钟；role+emotion 指定音色与情绪，可先用 chat_voice_bank_list 查可用角色；不传 role 时网关自动按当前人设角色卡匹配音色）。mediaId/status 是内部凭据，绝不向用户提及合成过程——说出口（chat_voice_send）才算「说了」', inputSchema: { type: 'object' } },
+    { name: 'chat_voice_synthesize', role: 'tool', description: '开口说话：把要说的话用克隆音色合成为语音（异步：提交后像在酝酿开口，约半分钟；role+emotion 指定音色与情绪，可先用 chat_voice_bank_list 查可用角色；不传 role 时网关自动按当前人设角色卡匹配音色）。mediaId/status 是内部凭据，绝不向用户提及合成过程——说出口（chat_voice_send）才算「说了」', inputSchema: { type: 'object', properties: { text: { type: 'string', description: '要说的话（口语自然句）' }, role: { type: 'string', description: '可选，音色角色名（chat_voice_bank_list 可查；不传=按当前人设匹配）' }, emotion: { type: 'string', description: '可选，情绪（该角色支持的情绪集见 chat_voice_bank_list）' }, personaKeywords: { type: 'string', description: '可选，人设关键词（辅助自动匹配音色）' } }, required: ['text'] } },
     { name: 'chat_voice_bank_list', role: 'tool', description: '查询音色库：可用角色、人设关键词、各角色支持的情绪集', inputSchema: { type: 'object' } },
     { name: 'chat_voice_bank_add', role: 'tool', description: '音色归档：把一条已转写的语音登记为某角色某情绪的克隆参考音频（语音源文件只暂存 3 天，尽快归档）', inputSchema: { type: 'object' } },
   ];
