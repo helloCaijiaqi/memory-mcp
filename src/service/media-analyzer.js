@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { phashFromFile, PHASH_CONFIRM_DISTANCE } from './image-phash.js';
+import { isStickerKeyword, CARTOON_STYLE_RE, SCREENSHOT_RE } from './sticker-rules.js';
 
 export const DEFAULT_MEDIA_ANALYZER_CONFIG = {
   enabled: true,
@@ -187,13 +188,16 @@ export function createMediaAnalyzer({ store, service, llm, identity, config = {}
       const source = typeof out === 'string' ? 'llm-fallback' : String(out?.source || 'llm-fallback');
       tags.push(source === 'llm-fallback' ? 'via-llm-fallback' : `via-${source}`);
       if (!desc) return { ok: false, reason: 'empty-desc' };
-      // 表情启发式（2026-11-26）：短边小图 + 字节小，或描述含表情关键词 → is_sticker。
-      // 判错代价低（下次识图可修正），阈值放宽松一侧。
+      // 表情启发式（2026-11-26 引入；2026-12-05 收紧）：is_sticker 已三重生效
+      // （入库即收藏/存量回填/stickerOnly 检索面），误判代价=永久保留+检索污染，
+      // 判定从「宽松可修正」改为「强信号才判」。规则抽在 sticker-rules.js 共享
+      // （与存量纠偏脚本同源）；裸「表情」两义与小图误判的根因见该模块头注释。
       let bytes = 0;
       try { bytes = asset.sourcePath && fs.existsSync(asset.sourcePath) ? fs.statSync(asset.sourcePath).size : 0; } catch { bytes = 0; }
       const shortSide = ph ? Math.min(ph.width, ph.height) : null;
-      const stickerLike = (shortSide != null && shortSide <= 240 && bytes > 0 && bytes <= 400 * 1024)
-        || /表情|表情包|梗图|贴纸|贴图|sticker|emoji/i.test(desc);
+      const stickerLike = isStickerKeyword(desc)
+        || (shortSide != null && shortSide <= 240 && bytes > 0 && bytes <= 400 * 1024
+          && CARTOON_STYLE_RE.test(desc) && !SCREENSHOT_RE.test(desc));
       if (stickerLike) tags.push('表情');
       // 身份比对（2026-12-03 身份特征体系；2026-12-04 语义判别路）：识别完成即自动跑。
       // 词元/phash 只当**触发器**（loose 模式：overlap≥2 或 phash≤30 入候选）——真图措辞

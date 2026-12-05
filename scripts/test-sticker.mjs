@@ -143,6 +143,34 @@ assert.equal(miss[0].matchType, 'popular', '未登记图查询降级 popular 兜
   assert.equal(hot[0].id, sid(15), 'markUsed 后热度序第一');
 }
 
+// ---------- 7.5) 表情判定规则（2026-12-05 收紧回归）：误判样本不判、真表情保留 ----------
+{
+  const { isStickerKeyword, CARTOON_STYLE_RE, SCREENSHOT_RE } = await import('../src/service/sticker-rules.js');
+  // 误判样本（本轮 DSH 反馈的实锤）：裸「表情」facial 语义/截图/形象图 → 不判
+  const negatives = [
+    '这张图片展示了一个卡通风格的蓝发女孩，表情有些害羞',        // 角色形象图（旧规则误收）
+    '蓝色长发大眼的Q版女仆立牌摆放在木桌上，面无表情略显无奈',    // 立牌
+    '这张图片展示了一个卡通角色在火焰中喝茶，表情平静',            // facial 语义
+    '这张图片展示了两个不同的加密货币挖矿项目的统计数据',          // 统计截图（尺寸路径误收）
+  ];
+  assert.equal(isStickerKeyword(negatives[0]), false, '裸「表情」facial 语义不再命中');
+  assert.equal(isStickerKeyword(negatives[1]), false, '立牌（面无表情）不再命中');
+  assert.equal(isStickerKeyword(negatives[2]), false, '「表情平静」不再命中');
+  assert.equal(isStickerKeyword(negatives[3]), false, '统计截图不命中关键词');
+  // 尺寸路径组合：小图 + 卡通风格 + 无截图特征 → 判；小图 + 截图特征 → 不判
+  assert.ok(CARTOON_STYLE_RE.test(negatives[0]), '角色形象有卡通风格词（尺寸路径需叠加判断）');
+  assert.ok(SCREENSHOT_RE.test(negatives[3]), '统计截图被 SCREENSHOT_RE 排除');
+  // 真表情样本：强信号保留
+  const positives = [
+    '经典表情包：白色小人面无表情双手扶头，配字"真叫人头大"',
+    '这是一张黑白熊猫头表情包（网络迷因图）',
+    '这张图片是一个表情包，展示了一个哭泣的表情符号。',
+    'Q版蓝发女仆少女躲在一旁俏皮偷看，配文字"偷偷看"，表情呆萌害羞',
+    '这张图片展示了一个带有恶作剧表情的卡通角色，并附有"恶作剧"两个字。',
+  ];
+  for (const d of positives) assert.equal(isStickerKeyword(d), true, `真表情保留: ${d.slice(0, 20)}`);
+}
+
 // ---------- 8) favoriteStickers 存量回填（2026-12-05 收藏闭环）----------
 {
   const backfilled = media.favoriteStickers();
