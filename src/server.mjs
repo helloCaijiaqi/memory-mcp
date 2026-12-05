@@ -407,6 +407,11 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
     logger: log,
   });
   mediaAnalyzer.start();
+  // 存量表情收藏回填（2026-12-05 收藏闭环修复）：「识别完成 isSticker → 自动收藏」
+  // 上线前积压的表情（is_sticker=1 且未收藏）启动时一次性补标——豁免清退 + 注入
+  // 热度语义生效。幂等，已收藏跳过。
+  const backfilled = media.favoriteStickers();
+  if (backfilled.length) log(`[media] 存量表情收藏回填 ${backfilled.length} 条`);
   // 媒体缺省清退（媒体管道 v2）：未收藏且超龄（缺省 30 天）的资产删源文件+删记录，
   // 删行时批量修复摘要/raw 占位符；收藏豁免。配置 config.json mediaRetention 块。
   // 装配先于 voiceBank（2026-11-26）：scanner prune 的 retireAsset 清退管道接线
@@ -454,7 +459,9 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
   // 8s 超时（日志实证 255 次失败）——长任务统一「提交→轮询确认」作业模式。save 是
   // 首个用户（chat_memory_save async:true）；日志采集等后续长任务复用同一节点。
   const jobs = subject
-    ? createJobRunner({ stateFile: path.join(cfg.stateDir, 'data', 'jobs.json'), logger: log })
+    // stateDir 本身就是 state\data（memory.db 所在目录）——2026-12-05 修正多拼的一层
+    // 'data'（每次作业持久化 ENOENT，重启丢作业状态；缓冲在网关幂等重投兜底）。
+    ? createJobRunner({ stateFile: path.join(cfg.stateDir, 'jobs.json'), logger: log })
     : null;
   const sessionSave = subject
     ? createSessionSave({
@@ -477,7 +484,9 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
       mediaAnalyzer,
       // 摘要待补窗口队列持久化（2026-12-05 时滞修复锚点 C）：LLM 失败的窗口跨重启
       // 仍可补写——重启不再永久丢失补写机会（实测 11 天时滞的成因之一）。
-      config: { pendingFile: path.join(cfg.stateDir, 'data', 'session-save-pending.json') },
+      // stateDir 即 state\data（memory.db 所在目录）——2026-12-05 修正多拼的一层
+      // 'data'（每次 save 刷 ENOENT，与 job-runner 同款）。
+      config: { pendingFile: path.join(cfg.stateDir, 'session-save-pending.json') },
       logger: log,
     })
     : null;

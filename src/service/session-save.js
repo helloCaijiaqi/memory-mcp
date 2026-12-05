@@ -51,6 +51,18 @@ function formatTime(ts) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : String(ts);
 }
 
+// createdAt 合理区间闸（2026-12-05 ts-2001 修复纵深）：合法 epoch 毫秒须落在
+// [now-10年, now+5min]——V8 legacy 日期解析（缺年份补 2001）等上游解析垃圾在此
+// 拦截，越界回退 fallback（窗口时间/save 时刻）。导出供单测直接断言边界。
+export function normalizeCreatedAt(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  const now = Date.now();
+  const min = now - 10 * 365.25 * 24 * 3600 * 1000;
+  const max = now + 5 * 60 * 1000;
+  return n >= min && n <= max ? n : fallback;
+}
+
 /** 去掉 markdown 代码围栏后解析 JSON（部分服务端无视 response_format）。 */
 function parseLlmJson(text) {
   const cleaned = String(text ?? '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
@@ -269,7 +281,10 @@ export function createSessionSave({
         nickname: typeof raw.nickname === 'string' && raw.nickname.trim() ? raw.nickname.trim() : '',
         card: typeof raw.card === 'string' && raw.card.trim() ? raw.card.trim() : '',
         text,
-        createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : at,
+        // createdAt 合理区间闸（2026-12-05 ts-2001 修复纵深）：isFinite 挡不住解析
+        // 垃圾（历史上 2001 年错位 35 条穿透到此）。区间 [now-10年, now+5min]，越界
+        // 回退窗口时间 at——防线在网关 parseSnapshotAt（根治），此处兜任何上游再错。
+        createdAt: normalizeCreatedAt(raw.createdAt, at),
         kind: typeof raw.kind === 'string' && raw.kind.trim() ? raw.kind.trim() : 'text',
         // 媒体元数据（save payload 可选字段，向后兼容）：供 ensureAssets 幂等建详情。
         media: Array.isArray(raw.media) ? raw.media : [],

@@ -332,7 +332,10 @@ export function normalizeRawRow(row, { now = nowMs() } = {}) {
     text: String(row.text ?? ''),
     meta,
     anchor: String(row.anchor ?? '').trim() || anchorId(sessionId, msgId),
-    createdAt: clampInt(row.createdAt, 0, Number.MAX_SAFE_INTEGER, now),
+    // 下限 2020-01-01（2026-12-05 ts-2001 修复纵深）：0→MAX_SAFE_INTEGER 挡不住
+    // 2001 年解析垃圾；<2020 的 epoch 视为上游解析错误回退 now。防线在网关
+    // parseSnapshotAt + session-save normalizeCreatedAt，此处兜底直写 store 的路径。
+    createdAt: clampInt(row.createdAt, 1_577_836_800_000, Number.MAX_SAFE_INTEGER, now),
     archivedAt: row.archivedAt == null ? null : clampInt(row.archivedAt, 0, Number.MAX_SAFE_INTEGER, null),
   };
 }

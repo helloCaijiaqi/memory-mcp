@@ -14,7 +14,7 @@ import { openStore } from '../src/store/store-api.js';
 import { createMemoryService } from '../src/service/memory-service.js';
 import { createProfileService } from '../src/service/profile-service.js';
 import { createSubjectService } from '../src/service/subject-service.js';
-import { createSessionSave } from '../src/service/session-save.js';
+import { createSessionSave, normalizeCreatedAt } from '../src/service/session-save.js';
 import { createRelationService } from '../src/service/relation-service.js';
 import { createRelationGuard } from '../src/service/relation-guard.js';
 
@@ -230,4 +230,15 @@ test('save：LLM 失败窗口持久化——重启（新实例挂同一 pendingF
   assert.ok(summaryRows.some((row) => String(row.content).includes("牛肉面")), "补写摘要落库（或重放直接摘要）");
   assert.equal(fs.existsSync(pendingFile), false, "补写完成后 pendingFile 清空");
   store2.close();
+});
+
+test('createdAt 区间闸：越界值（2001 错位/未来/非数）回退 fallback，不落库（ts-2001 纵深）', () => {
+  const now = Date.now();
+  const at = now - 3600_000;
+  assert.equal(normalizeCreatedAt(1_007_423_280_000, at), at, '2001 年错位值回退');
+  assert.equal(normalizeCreatedAt(now + 10 * 60_000, at), at, '未来 >5min 回退');
+  assert.equal(normalizeCreatedAt(now + 60_000, at), now + 60_000, '未来 ≤5min 放行（时钟漂移容忍）');
+  assert.equal(normalizeCreatedAt(now - 365 * 24 * 3600 * 1000, at), now - 365 * 24 * 3600 * 1000, '一年前放行');
+  assert.equal(normalizeCreatedAt('abc', at), at, '非数回退');
+  assert.equal(normalizeCreatedAt(undefined, at), at, '缺失回退');
 });
