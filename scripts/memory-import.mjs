@@ -211,9 +211,24 @@ function main() {
     }
     if (failures.length === 0) step(`行数比对: ${Object.keys(counts).length} 表全部一致`);
 
-    const ms = mediaStats();
-    if (ms.files !== manifest.media.files) failures.push(`媒体文件数: 期望 ${manifest.media.files}，实际 ${ms.files}`);
-    else step(`媒体: ${ms.files} 文件 / ${(ms.bytes / 1024 / 1024).toFixed(1)}MB 一致`);
+    // 媒体验证：v2 包（引用口径）按 manifest.files 清单逐文件存在 + 数量一致；
+    // v1 旧包（无清单）降级为目录总量比对。
+    if (manifest.v >= 2 && Array.isArray(manifest.media.files)) {
+      const expected = manifest.media.files;
+      const missingFiles = expected.filter((rel) => !fs.existsSync(path.join(DATA_DIR, rel)));
+      if (missingFiles.length > 0) {
+        failures.push(`媒体清单缺失 ${missingFiles.length}/${expected.length} 个（如 ${missingFiles.slice(0, 3).join(', ')}）`);
+      } else {
+        const ms = mediaStats();
+        const extra = ms.files - expected.length;
+        if (extra !== 0) step(`注：目标 media\\ 比清单多 ${extra} 个文件（现有目录残留，不影响功能）`);
+        step(`媒体（引用口径）: ${expected.length} 文件全部存在 / ${(manifest.media.bytes / 1024 / 1024).toFixed(1)}MB`);
+      }
+    } else {
+      const ms = mediaStats();
+      if (ms.files !== manifest.media.files) failures.push(`媒体文件数: 期望 ${manifest.media.files}，实际 ${ms.files}`);
+      else step(`媒体: ${ms.files} 文件 / ${(ms.bytes / 1024 / 1024).toFixed(1)}MB 一致`);
+    }
 
     // 抽查 source_path 存在性（前 20 行 + 收藏表情全查）
     let checked = 0;
@@ -242,7 +257,7 @@ function main() {
   console.log(`
 [import] ✔ 记忆数据安装完成${rewriteNote}
   库: ${DB_PATH}
-  媒体: ${MEDIA_DIR}\\（${manifest.media.files} 文件）
+  媒体: ${MEDIA_DIR}\\（${manifest.v >= 2 ? manifest.media.count : manifest.media.files} 文件）
   回滚备份: state\\memory-archive\\（*.pre-import-${ts}）
   下一步：起服 node src\\server.mjs，用表情检索/历史召回实测`);
 }

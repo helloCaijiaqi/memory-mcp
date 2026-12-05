@@ -94,28 +94,35 @@ function tableCounts(db) {
   return counts;
 }
 
-/** media 目录统计：文件数 + 字节总数 */
-function mediaStats() {
-  let files = 0;
+/** media 引用口径统计（2026-12-05 v2 瘦身）：只打包 media_asset.source_path 引用的
+ *  文件——「详情列表中有解析含义的资产」才迁移；表外孤儿文件（清退残留/归并旧文件）
+ *  库内零引用，迁过去也不会被任何功能使用。返回清单供 tar -T 打包与 import 验证。 */
+function referencedMedia() {
+  const d = new DatabaseSync(DB_PATH, { readOnly: true });
+  let rows;
+  try {
+    rows = d.prepare('SELECT source_path FROM media_asset').all();
+  } finally {
+    d.close();
+  }
+  const seen = new Set();
+  const files = [];
   let bytes = 0;
-  const walk = (dir) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return; // media 目录不存在 = 0
-    }
-    for (const e of entries) {
-      const p = path.join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      else {
-        files += 1;
-        bytes += fs.statSync(p).size;
-      }
-    }
-  };
-  walk(MEDIA_DIR);
-  return { files, bytes };
+  let missing = 0;
+  for (const r of rows) {
+    if (!r.source_path) continue;
+    const abs = path.resolve(r.source_path);
+    const key = abs.toLowerCase();
+    if (seen.has(key)) continue; // 归并变体可能指向同一主文件
+    seen.add(key);
+    if (!fs.existsSync(abs)) { missing += 1; continue; }
+    const rel = path.relative(DATA_DIR, abs);
+    if (rel.startsWith('..')) continue; // 表内引用但落在 data 之外（历史脏数据）：不打包不误报
+    files.push(rel.replaceAll('\\', '/'));
+    bytes += fs.statSync(abs).size;
+  }
+  files.sort();
+  return { mode: 'referenced', count: files.length, bytes, missing, files };
 }
 
 function sha256File(file) {
@@ -156,9 +163,9 @@ async function main() {
       db.close();
     }
 
-    // 3) 基线快照 → manifest.json
+    // 3) 基线快照 → manifest.json（v2：媒体为引用口径，files 清单供 import 逐文件验证）
     const manifest = {
-      v: 1,
+      v: 2,
       kind: 'memory-archive',
       schemaVersion: (() => {
         const d = new DatabaseSync(DB_PATH, { readOnly: true });
@@ -171,20 +178,34 @@ async function main() {
         const d = new DatabaseSync(DB_PATH, { readOnly: true });
         try { return tableCounts(d); } finally { d.close(); }
       })(),
-      media: mediaStats(),
+      media: referencedMedia(),
     };
     fs.mkdirSync(OUT_DIR, { recursive: true });
     const manifestPath = path.join(OUT_DIR, 'manifest.json');
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     const tableSummary = Object.entries(manifest.tables).map(([k, v]) => `${k}=${v}`).join(' ');
     step(`基线: ${tableSummary}`);
-    step(`媒体: ${manifest.media.files} 文件 / ${(manifest.media.bytes / 1024 / 1024).toFixed(1)}MB`);
+    step(`媒体（引用口径）: ${manifest.media.count} 文件 / ${(manifest.media.bytes / 1024 / 1024).toFixed(1)}MB`
+      + (manifest.media.missing ? `，表内引用缺失 ${manifest.media.missing} 个（懒清退待处理，不入包）` : ''));
 
-    // 4) 打包（零拷贝：tar 直接从 data 与 archive 两个源取）
+    // 4) 打包（媒体走 staging 复制：bsdtar 的 -T 与第二段 -C 交错时行为错乱
+    //    （实测最小复现 FAIL、无 -T 对照 OK），故引用文件先按 media/ 相对结构
+    //    复制到临时 staging，再正常三段 -C 打包——孤儿文件留在源机不带走）
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
     const zipPath = path.join(OUT_DIR, `memory-archive-${stamp}.zip`);
-    step(`打包 → ${path.basename(zipPath)}（277MB 级，约 1-2 分钟）…`);
-    execFileSync('tar', ['-a', '-c', '-f', zipPath, '-C', DATA_DIR, 'memory.db', 'media', '-C', OUT_DIR, 'manifest.json'], { stdio: 'pipe' });
+    const staging = path.join(OUT_DIR, `.media-staging-${stamp}`);
+    step(`打包 → ${path.basename(zipPath)}（${(manifest.media.bytes / 1024 / 1024).toFixed(0)}MB 级，约 1-2 分钟）…`);
+    try {
+      fs.mkdirSync(staging, { recursive: true });
+      for (const rel of manifest.media.files) {
+        const dst = path.join(staging, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(DATA_DIR, rel), dst);
+      }
+      execFileSync('tar', ['-a', '-c', '-f', zipPath, '-C', staging, 'media', '-C', DATA_DIR, 'memory.db', '-C', OUT_DIR, 'manifest.json'], { stdio: 'pipe' });
+    } finally {
+      try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* 清理失败不影响产物 */ }
+    }
     const zipSize = fs.statSync(zipPath).size;
     if (zipSize < 1024 * 1024) fatal(`产物异常（${zipSize}B 过小），中止`);
     const sha = sha256File(zipPath);
