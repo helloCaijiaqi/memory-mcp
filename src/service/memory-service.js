@@ -137,10 +137,13 @@ export function createMemoryService({ store, config = {}, platformPolicy, profil
 
     const slangRows = store.slang.query({ status: 'confirmed', order: 'stable', limit: head.maxSlang + 1 }).rows;
 
-    // 多媒体（media memory tier）：ready 且有描述的资产，一行一资产（渲染层再按 id 稳定化）。
+    // 多媒体（media memory tier）：ready 且有描述的资产，热度序取候选（use_count 降序
+    // ——2026-12-05 表情闭环修复：原 stable(id ASC) 恒注入最早入库的 8 条死库存，
+    // 常用表情永远进不了 head）。渲染层再按 id 稳定化（head 缓存按字节比对，取数层
+    // 热度变化只在 head 重建断点生效，不破坏断点内缓存）。
     // store.media 缺席（降级后端旧数据）时安全跳过——head 不因媒体层缺席而失败。
     const mediaRows = typeof store.media?.query === 'function'
-      ? store.media.query({ status: 'ready', order: 'stable', limit: head.maxMedia + 1 }).rows
+      ? store.media.query({ status: 'ready', order: 'hot', limit: head.maxMedia + 1 }).rows
       : [];
     return { longRows, relationRows, emotionRows, slangRows, mediaRows };
   }

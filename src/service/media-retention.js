@@ -127,15 +127,17 @@ export function createMediaRetention({
     try {
       const cutoff = Date.now() - Math.max(1, cfg.retentionDays) * 24 * 60 * 60_000;
       const { rows } = media.list({ limit: cfg.batchSize });
-      // 候选（2026-11-26 清退语义重设计；2026-12-04 口径更新）：
-      //   favorited=1 → 豁免（收藏是「主动删文件」路径的唯一豁免依据）；
+      // 候选（2026-11-26 清退语义重设计；2026-12-04 口径更新；2026-12-05 isSticker 豁免）：
+      //   favorited=1 → 豁免（收藏是「主动删文件」路径的豁免依据）；
+      //   isSticker=1 → 豁免（表情包是用户的长期资产：用户专门从表情面板选它发出来
+      //   即最强的收藏信号——不能等识别完成打收藏标，识别中窗口期同样豁免）；
       //   synthesizing → 硬约束跳过（合成 25-90s 中间态，sourcePath 为空绝不误删）；
       //   pending 且无 sourcePath → 硬约束跳过（analyzer 队列中间态）；
       //   identityRef 不豁免（2026-12-04 用户口径）：身份认知样本源是特征库
       //   （roles/<名>/identity/），媒体资产上的身份标记只是识图历史——超龄照清，
       //   记忆经描述封存进 raw；ready 隐式豁免已移除——未收藏超龄一律清。
       const candidates = rows.filter(
-        (r) => !r.favorited && !(r.status === 'synthesizing' || (r.status === 'pending' && !r.sourcePath))
+        (r) => !r.favorited && !r.isSticker && !(r.status === 'synthesizing' || (r.status === 'pending' && !r.sourcePath))
           && Number.isFinite(r.updatedAt) && r.updatedAt < cutoff,
       );
       // 删行前快照（类型保持 + 描述封存的原料）：id → { desc, kind }
@@ -190,6 +192,7 @@ export function createMediaRetention({
     let cur = row;
     try { cur = media.get(id) ?? row; } catch { /* 行已不在，按传入行处理 */ }
     if (cur?.favorited) return { skipped: 'favorited' };
+    if (cur?.isSticker) return { skipped: 'sticker' }; // 表情包豁免（2026-12-05，与批量口径一致）
     if (cur?.status === 'synthesizing' || (cur?.status === 'pending' && !cur.sourcePath)) return { skipped: 'transient' };
     const snapshots = new Map([[id, { desc: cur.desc ?? cur.textContent ?? '', kind: cur.kind ?? 'image' }]]);
     // 源文件路径：详情行为准（收媒体路径在 DB）；合成产物旧数据 sourcePath 为空时

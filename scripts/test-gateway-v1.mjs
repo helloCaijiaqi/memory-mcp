@@ -409,5 +409,44 @@ await check('rotate：换密钥不重置防重放 nonce 窗口', async () => {
   }
 }
 
+// ── chat_sticker_find handler（2026-12-05 表情闭环）──────────────────────────
+{
+  const stickerRows = [
+    { id: 'ma_aaaaaaaaaaaa', desc: '大笑表情', tags: ['表情'], useCount: 3, matchType: 'semantic' },
+    { id: 'ma_bbbbbbbbbbbb', desc: '无语表情', tags: ['表情'], useCount: 1, matchType: 'popular' },
+  ];
+  const gwSticker = createGatewayV1({
+    auth: createGatewayAuth({ secret: SECRET, serviceId: REG_ID }),
+    memory: fakeMemory, recall: fakeRecall, identity: fakeIdentity,
+    media: { stickerFind: ({ text, limit }) => { gwSticker.lastArgs = { text, limit }; return stickerRows; } },
+    logger: () => {},
+  });
+  const apiSticker = createHttpApi({ memory: fakeMemory, recall: fakeRecall, token: 'local-tok', gateway: gwSticker, port: 0 });
+  const { port: stickerPort } = await apiSticker.listen();
+  const stickerCall = (args, callId = 'stk-1') => {
+    const body = JSON.stringify({ v: 1, callId, tool: 'chat_sticker_find', args, sessionKey: 'qq:group:sticker-test' });
+    return post(stickerPort, '/v1/tools/call', { headers: signRequest({ secret: SECRET, adapterId: REG_ID, body }), body });
+  };
+  try {
+    await check('sticker_find：语义检索透传 text/limit，返回 mediaId/desc/matchType', async () => {
+      const res = await stickerCall({ text: '开心', limit: 2 });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.data.hits, 2);
+      assert.equal(res.body.data.media[0].mediaId, 'ma_aaaaaaaaaaaa');
+      assert.equal(res.body.data.media[0].matchType, 'semantic');
+      assert.equal(gwSticker.lastArgs.text, '开心', 'text 透传');
+      assert.equal(gwSticker.lastArgs.limit, 2, 'limit 透传');
+      assert.equal(res.body.data.note, undefined, '带 text 无 note');
+    });
+    await check('sticker_find：无 text → popular 兜底 + note', async () => {
+      const res = await stickerCall({});
+      assert.equal(res.body.data.hits, 2);
+      assert.match(res.body.data.note, /常用表情/);
+    });
+  } finally {
+    await apiSticker.close();
+  }
+}
+
 console.log(`\nℹ tests ${passed + failed}\nℹ pass ${passed}\nℹ fail ${failed}`);
 process.exitCode = failed > 0 ? 1 : 0;

@@ -246,10 +246,31 @@ export function createGatewayV1({
       }));
       const items = media.selectForSend(pool, { query: text, limit });
       return {
-        media: items,
-        ...(text ? {} : { note: '未给 query：按使用热度+随机返回收藏的媒体' }),
+      media: items,
+      ...(text ? {} : { note: '未给 query：按使用热度+随机返回收藏的媒体' }),
       };
-    },
+      },
+      // 表情专用三级检索（2026-12-05 表情闭环）：只搜 is_sticker=1（天然过滤聊天截图等
+      // 杂图），语义 miss 时 popular（use_count 降序）兜底——「想配表情但想不出词」也能
+      // 拿到常用候选。chat_media_search 面向全媒体池（392 个含截图），闲聊配表情用本工具。
+      chat_sticker_find: async (args) => {
+        if (!media) throw new Error('媒体服务未装配（检查 server.mjs）');
+        const text = String(args?.text ?? '').trim().slice(0, 120);
+        // 上限 500 与 media-service.stickerFind 同步（2026-12-05 全量目录能力）。
+        const limit = Number.isSafeInteger(args?.limit) ? Math.min(500, Math.max(1, args.limit)) : 10;
+        const rows = media.stickerFind({ text, limit });
+        return {
+          hits: rows.length,
+          media: rows.map((r) => ({
+            mediaId: r.id,
+            desc: r.desc,
+            tags: r.tags,
+            useCount: r.useCount ?? 0,
+            matchType: r.matchType,
+          })),
+          ...(text ? {} : { note: '未给 text：按使用热度返回常用表情' }),
+        };
+      },
     // 按 mediaId 查询资产详情；wait=true 时对 pending 资产同步等解析完成（上限
     // 20s：本地 ASR/识图秒级就绪，20s 是安全上界）——语音的「等转写」通道
     //（图片已有 chat_image_describe 同步等）。
@@ -336,8 +357,9 @@ export function createGatewayV1({
       };
     },
     // 主动解析（媒体管道 v3）：DSH 当轮想看图时经此触发 vision 解析——
-    // ready 直接返回已有描述；pending 同步解析（超时降级后台队列，绝不标 failed）；
-    // 收藏语义重设计后「进入详情表且被解析 = 收藏」，无收藏动作工具。
+    // ready 直接返回已有描述；pending 同步解析（超时降级后台队列，绝不标 failed）。
+    // 收藏动作工具是 chat_media_favorite（2026-12-05 修正残留注释：旧文案称
+    // 「被解析=收藏，无收藏动作工具」，与实际收藏体系矛盾）。
     // 换源重识（2026-11-26）：source（强制仅用该源，失败不降级）或 refresh（跳过缓存
     // 全链重跑）任一存在时绕过 ready 短路——重识结果经 updateDesc 覆盖旧描述。
     chat_image_describe: async (args) => {
@@ -631,6 +653,7 @@ export function createGatewayV1({
     { name: 'chat_memory_record', role: 'tool', description: '写入单条长期记忆（显式「记住某件事」路径）', inputSchema: { type: 'object', properties: { content: { type: 'string', description: '记忆内容（一句完整陈述，如「小六喜欢奶茶」）' }, kind: { type: 'string', enum: ['episodic', 'semantic', 'relation', 'emotion'], description: '记忆类型：episodic=事件、semantic=事实/偏好、relation=关系、emotion=情绪' }, subjectId: { type: 'string', description: '可选，关于谁（群名片/昵称/QQ号，自动解析）' }, category: { type: 'string', description: '可选，自定义分类标签' }, importance: { type: 'number', description: '可选，重要度 0-10（越高越难衰减）' } }, required: ['content'] } },
     { name: 'chat_memory_forget', role: 'tool', description: '删除指定的长期记忆条目', inputSchema: { type: 'object' } },
     { name: 'chat_media_search', role: 'tool', description: '从收藏的媒体（已识别的图片/表情等）按含义检索，返回定量候选列表（语义匹配度×使用热度×随机采样，mediaId+描述+热度）——发送前先用本工具选图，配合网关媒体发送工具使用', inputSchema: { type: 'object', properties: { query: { type: 'string', description: '检索意图（如「搞笑表情」「黄昏天空」）' }, kind: { type: 'string', enum: ['image', 'voice', 'video', 'file'], description: '可选，媒体类型过滤' }, limit: { type: 'number', description: '可选，返回条数上限（默认 5，最大 50）' } } } },
+    { name: 'chat_sticker_find', role: 'tool', description: '找收藏的表情包（专用检索，只搜表情库不混截图）：按含义（画面/情绪词如「猫猫看表」「无语」「开心」）语义匹配；不传 text = 按使用热度返回常用表情（默认 10 个，热度=发送频率，常用的排前面）。想浏览全部收藏表情挑着用时，不传 text + limit=500 拿全量目录。聊天情绪合适时（玩梗/调侃/开心/无语）先调它选表情，拿 mediaId 交给网关发送工具直发', inputSchema: { type: 'object', properties: { text: { type: 'string', description: '想要什么表情（画面/含义关键词）；不传=按使用热度返回' }, limit: { type: 'number', description: '可选，返回条数上限（默认 10，最大 500；传 500=全量表情目录）' } } } },
     { name: 'chat_media_get', role: 'tool', description: '按 mediaId 查询多媒体资产详情（描述/标签/发送凭据）。消息文本里的 [图片|ma_xxx] / [语音|ma_xxx] 占位符中 ma_xxx 即 mediaId。wait=true 对解析中的资产同步等结果（语音转写/图片识别几秒就绪）——收到语音/图片想等内容就用它。mediaId/status/ref 是内部凭据：只用于工具参数，绝不向用户提及', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, wait: { type: 'boolean', description: 'true=解析中时同步等结果（上限 20s）' }, waitMs: { type: 'number', description: '等待上限毫秒（默认 20000）' } }, required: ['mediaId'] } },
     { name: 'chat_media_mark_used', role: 'tool', description: '标记某媒体资产被使用（发送后回写学习信号）', inputSchema: { type: 'object' } },
     { name: 'chat_media_record', role: 'tool', description: '登记多媒体资产（网关实时旁路：hashId→fileRef/url 指导清单，幂等）', inputSchema: { type: 'object' } },

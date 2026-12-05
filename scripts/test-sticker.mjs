@@ -116,5 +116,41 @@ const queryB64 = fs.readFileSync(path.join(dir, 'query.png')).toString('base64')
 const miss = media.stickerFind({ imageBase64: queryB64 });
 assert.equal(miss[0].matchType, 'popular', '未登记图查询降级 popular 兜底');
 
+// ---------- 5.5) limit 参数化（2026-12-05 表情目录能力）：默认 10 / 精确条数 / 封顶 500 ----------
+{
+  // 造 12 张 ready 表情，覆盖「默认 10」判断（库存 < 默认时全量返回也合法，需 >10 才能验证默认截断）
+  for (let i = 10; i <= 21; i += 1) {
+    const id = sid(i);
+    store.media.put({ id, sessionId, kind: 'image', sourcePath: path.join(dir, 'other.png'), hash: `hb${i}` });
+    media.updateDesc(id, { desc: `测试表情${i}`, tags: [], status: 'ready', isSticker: true });
+  }
+  const def = media.stickerFind({});
+  assert.equal(def.length, 10, `默认返回 10 个（实际 ${def.length}）`);
+  const three = media.stickerFind({ limit: 3 });
+  assert.equal(three.length, 3, 'limit=3 精确 3 个');
+  const capped = media.stickerFind({ limit: 9999 });
+  // 基线口径与被测路径一致：stickerFind popular 走 stickerOnly（search 不透传该参数，
+  // 计数须排除非表情图如 other.png）。stickerFind({limit:500}) 即全量参照。
+  const allStickers = media.stickerFind({ limit: 500 });
+  assert.equal(capped.length, allStickers.length, 'limit=9999 与 500 等价（封顶 500）');
+  assert.ok(capped.length >= 12, `全量含新建 12 张（实际 ${capped.length}）`);
+  assert.ok(!capped.some((r) => r.id === sid(3)), 'stickerOnly：非表情图不出现在 popular 面');
+  const zero = media.stickerFind({ limit: 0 });
+  assert.ok(zero.length >= 1, 'limit=0 降级默认（≥1 个）');
+  // 热度序：markUsed 过的排前面
+  media.markUsed(sid(15));
+  const hot = media.stickerFind({ limit: 2 });
+  assert.equal(hot[0].id, sid(15), 'markUsed 后热度序第一');
+}
+
+// ---------- 8) favoriteStickers 存量回填（2026-12-05 收藏闭环）----------
+{
+  const backfilled = media.favoriteStickers();
+  assert.ok(backfilled.includes(sid(1)), 'isSticker 未收藏资产被回填');
+  assert.equal(media.get(sid(1)).favorited, true, '回填后 favorited=true');
+  const again = media.favoriteStickers();
+  assert.equal(again.length, 0, '幂等：已收藏不再回填');
+}
+
 try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows：sqlite 句柄未开放 close，留给系统清理 */ }
 console.log('test-sticker: all passed');

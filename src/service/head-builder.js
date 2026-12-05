@@ -123,8 +123,10 @@ function slangLine(row) {
 }
 
 function mediaLine(row) {
-  const kindLabel = { image: '图', voice: '语音', video: '视频', file: '文件' }[row.kind] ?? '媒体';
-  return `- [${kindLabel}] ${row.text}`;
+  // 带资产 id（2026-12-05 表情闭环修复）：id 是模型可直接使用的发送凭据——
+  // chat_image_send { mediaId } 直发。表情单列标签（isSticker），模型一眼识别可当表情用。
+  const label = row.isSticker ? '表情' : { image: '图', voice: '语音', video: '视频', file: '文件' }[row.kind] ?? '媒体';
+  return `- [${label}|${row.id}] ${row.text}`;
 }
 
 /**
@@ -135,7 +137,9 @@ function mediaLine(row) {
  *   关系：按 subject → key → scope → id 升序取前 maxRelation 条
  *   情绪：仅保留 emotionFreshMs 内的，按 subject → id 升序取前 maxRelation 条
  *   黑话：按 content → id 升序取前 maxSlang 条
- *   多媒体：按 id 升序取前 maxMedia 条（use_count 排序在取数层完成）
+ *   多媒体：取数层按热度（use_count 降序）取候选，渲染层按 id 稳定化截前 maxMedia 条
+ *   （2026-12-05 修正：原注释声称「use_count 排序在取数层完成」但实际传 stable=id ASC，
+ *   恒注入最早入库的 8 条死库存）
  */
 export function buildHead({
   longRows = [],
@@ -172,7 +176,13 @@ export function buildHead({
   if (relations.length) sections.push(['【关系】', ...relations.map((row) => relationLine(row, cfg))]);
   if (emotions.length) sections.push(['【情绪】', ...emotions.map((row) => emotionLine(row, cfg))]);
   if (slang.length) sections.push(['【黑话】', ...slang.map(slangLine)]);
-  if (media.length) sections.push(['【多媒体】', ...media.map(mediaLine)]);
+  if (media.length) sections.push([
+    '【多媒体】',
+    ...media.map(mediaLine),
+    // 使用引导（2026-12-05 表情闭环修复）：原来只列库存不给动作语义，模型从不调用
+    // 媒体工具（chat_media_search 0 次/发送 0 次）——明示发送路径与时机。
+    '- 以上媒体可发送：chat_image_send 直接用 [|ma_xxx] 里的 id；想找表情用 chat_sticker_find 按含义检索。聊天情绪合适时（玩梗/调侃/开心/无语）配一张表情，别每句都配。',
+  ]);
 
   const raw = sections.map((lines) => lines.join('\n')).join('\n');
   const clipped = clipText(raw, cfg.maxHeadChars, '…（头部已截断）');

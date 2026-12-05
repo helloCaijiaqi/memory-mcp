@@ -249,6 +249,14 @@ export function createMediaAnalyzer({ store, service, llm, identity, config = {}
       }
       const finalDesc = identityHint ? `${desc}${identityHint}` : desc;
       const row = service.updateDesc(asset.id, { desc: finalDesc, tags, status: 'ready', phash: ph?.hash, isSticker: stickerLike });
+      // 表情包入库即收藏（2026-12-05 收藏闭环修复）：用户专门从表情面板选它发出来
+      // 就是最强的「喜欢」信号——不等 use_count 发送热度（发送 0 的冷启动下该通道
+      // 永不触发）。幂等：已收藏重复 setFavorite 无副作用。失败不阻塞识别结果。
+      if (stickerLike) {
+        try { service.setFavorite(asset.id, true); } catch (error) {
+          logger(`media-analyzer: 表情自动收藏失败 ${asset.id}: ${error?.message ?? error}`);
+        }
+      }
       return { ok: Boolean(row && row.status === 'ready'), reason: row ? undefined : 'update-failed', identity: identityHit?.identityId };
     }
     if (kind === 'voice') {

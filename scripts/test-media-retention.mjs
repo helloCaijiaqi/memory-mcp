@@ -112,6 +112,25 @@ test('收藏豁免：favorited=1 超龄资产不清退（文件+记录永久保�
   } finally { close(); }
 });
 
+test('表情豁免：isSticker=1 超龄资产不清退（2026-12-05 收藏闭环，识别窗口期同样豁免）', async () => {
+  const { store, media, retention, mediaDir, close } = await open();
+  try {
+    const file = makeImage(mediaDir, 'sticker.png');
+    await media.ensureAssets({
+      sessionId: sessionKey(),
+      media: [{ id: 'ma_cafeface0007', kind: 'image', fileRef: file, createdAt: Date.now() - 60 * 86400_000 }],
+    });
+    // 超龄 + 表情判定，但未收藏（模拟「识别完成打 isSticker、favoriteStickers 尚未回填」窗口期）
+    const staleRow = media.get('ma_cafeface0007');
+    store.media.put({ ...staleRow, updatedAt: Date.now() - 60 * 86400_000, status: 'ready', desc: '大笑表情', isSticker: true, favorited: false });
+    assert.equal(media.get('ma_cafeface0007').favorited, false, '未收藏（纯 isSticker 豁免路径）');
+    const result = await retention.runOnce();
+    assert.equal(result.retired, 0, '表情资产豁免清退');
+    assert.ok(media.get('ma_cafeface0007'), '记录保留');
+    assert.ok(fs.existsSync(file), '源文件保留');
+  } finally { close(); }
+});
+
 test('identityRef 不豁免（2026-12-04 口径）：带身份标记的超龄资产照常清退', async () => {
   const { store, media, retention, mediaDir, close } = await open();
   try {

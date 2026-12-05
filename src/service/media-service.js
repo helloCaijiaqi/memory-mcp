@@ -19,7 +19,7 @@ import {
 export const DEFAULT_MEDIA_CONFIG = {
   mediaDir: '',             // 源文件落盘根目录（如 <repo>/state/media）；空 = 不落盘只留 ref
   maxDescChars: 200,
-  headLimit: 8,
+  headLimit: 10,
   downloadTimeoutMs: 15000,
   maxFileBytes: 20 * 1024 * 1024,
 };
@@ -422,8 +422,10 @@ export function createMediaService({ store, config = {}, repairPlaceholder = nul
    *   2. 文本 → FTS/LIKE 语义（semantic，仅 is_sticker=1）
    *   3. 兜底 → 常用表情（popular，use_count 降序——「长期使用」的表情排前面）
    */
-  function stickerFind({ text, imageBase64, limit = 5 } = {}) {
-    const cap = Math.max(1, Math.min(20, Math.round(Number(limit)) || 5));
+  function stickerFind({ text, imageBase64, limit = 10 } = {}) {
+    // 上限 500（2026-12-05）：不传 text = 按热度浏览收藏表情目录，传大 limit 可拿
+    // 全量（media_asset 全表当前 426 行）；500 与清退 list() 默认对齐，防误传超大值。
+    const cap = Math.max(1, Math.min(500, Math.round(Number(limit)) || 10));
     if (imageBase64) {
       const ph = phashOfBase64(imageBase64);
       if (ph?.hash) {
@@ -575,13 +577,15 @@ export function createMediaService({ store, config = {}, repairPlaceholder = nul
   function headRows({ limit } = {}) {
     const cap = limit ?? cfg.headLimit;
     // 被记住的优先（媒体管道 v3 收藏语义重设计）：有解析内容（status='ready'）的资产
-    // = 收藏含义，优先注入；无 favorited 标记概念。
-    const { rows } = m.query({ status: 'ready', limit: cap, order: 'stable' });
+    // = 收藏含义，优先注入；无 favorited 标记概念。热度序取候选（2026-12-05 表情闭环），
+    // 渲染层按 id 稳定化——head 缓存只在重建断点感知热度变化。
+    const { rows } = m.query({ status: 'ready', limit: cap, order: 'hot' });
     return rows
       .filter((r) => r.desc || r.textContent)
       .map((r) => ({
         id: r.id,
         kind: r.kind,
+        isSticker: Boolean(r.isSticker),
         text: `${r.desc || r.textContent}${r.tags.length ? ` #${r.tags.join(' #')}` : ''}`.slice(0, 200),
       }));
   }
@@ -596,6 +600,16 @@ export function createMediaService({ store, config = {}, repairPlaceholder = nul
     markSynthesizing,
     setFavorite,
     markUsed,
+    /** 存量表情收藏回填（2026-12-05 收藏闭环修复）：isSticker=1 且未收藏的 ready
+     * 资产补 setFavorite——「入库即收藏」逻辑上线前的存量表情一次性救回。幂等。
+     * 归并变体（mergedInto 非空）跳过：它们是主资产的重复行，收藏无意义。 */
+    favoriteStickers() {
+      const backfilled = [];
+      for (const r of m.query({ limit: 100000, order: 'stable' }).rows) {
+        if (r.isSticker && !r.favorited && !r.mergedInto && setFavorite(r.id, true)) backfilled.push(r.id);
+      }
+      return backfilled;
+    },
     /** 源文件迁出收藏池（语音瘦身用）：挪文件 + 更新 sourcePath */
     relocateSource,
     get,
