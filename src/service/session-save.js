@@ -23,6 +23,7 @@
 // LLM 未启用时跳过摘要/画像/关系步骤，raw + alias + epoch 照常落地（长期层退化为
 // record / 手动巩固，与旧版关闭 LLM 的行为一致）。
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { normalizeSessionId } from '../session-id.js';
 import { memoryRowId } from '../store/store-api.js';
 
@@ -122,16 +123,57 @@ export function createSessionSave({
   /**
    * 摘要待补窗口队列（2026-11-21 审计修复）：LLM 失败的窗口 raw 已落地但摘要
    * 缺失，记录于此；每次 save 成功后 drain 最旧窗口——从 raw 读回原文重新调
-   * LLM 补写。内存队列（服务重启丢补写机会，原文兜底仍在，代价可接受）。
+   * LLM 补写。
+   * 持久化（2026-12-05，时滞修复锚点 C）：原为纯内存队列，重启即丢——一次
+   * 「LLM 失败 + 之后进程重启」就把补写链永久打断（实测：11-25 的窗口直到
+   * 12-05 用户提问才被显式补记）。挂到 state/data 文件后重启恢复，队列上限
+   * 50 条防膨胀（超出丢最旧）。
    */
-  const pendingWindows = [];
+  const pendingWindows = loadPendingWindows();
+  function loadPendingWindows() {
+    if (!cfg.pendingFile) return [];
+    try {
+      const arr = JSON.parse(fs.readFileSync(cfg.pendingFile, 'utf8'));
+      if (!Array.isArray(arr)) return [];
+      return arr.filter((w) => w && typeof w.sessionId === 'string' && typeof w.windowHash === 'string').slice(-50);
+    } catch {
+      return [];
+    }
+  }
+  function persistPendingWindows() {
+    if (!cfg.pendingFile) return;
+    try {
+      if (pendingWindows.length === 0) {
+        fs.rmSync(cfg.pendingFile, { force: true });
+        return;
+      }
+      fs.writeFileSync(cfg.pendingFile, JSON.stringify(pendingWindows.slice(-50)));
+    } catch (error) {
+      logger(`save pending 持久化失败（不阻塞主路）：${error?.message ?? error}`);
+    }
+  }
 
   /**
    * 补写摘要：从 raw 读回窗口原文（scope: sessionId + since/until）→ 窗口哈希
    * 校验 → LLM → 写摘要行（与 save write 步骤 3 同口径，msgId 同哈希幂等）。
    * LLM 不可用/失败时保留 pending 等下次 save；窗口对不上（归档裁剪等）则放弃。
    */
+  let drainInFlight = false;
+  // 并发防护（2026-12-05 审计 P2-6）：本函数无锁 while + await + shift，并发调用
+  // 会交叉摘窗——两个调用者都取 pendingWindows[0]=W1，先完成者 shift 摘走 W1，
+  // 后完成者 shift 摘走从未处理的 W2 且 persist 落盘残缺队列 → W2 永久失去补写。
+  // 互斥让路：并发调用者直接返回空，等下次 save 末尾再触发补写。
   async function drainPendingWindows() {
+    if (drainInFlight) return [];
+    drainInFlight = true;
+    try {
+      return await drainLoop();
+    } finally {
+      drainInFlight = false;
+    }
+  }
+
+  async function drainLoop() {
     const done = [];
     while (pendingWindows.length > 0) {
       if (!usable()) break;
@@ -197,6 +239,7 @@ export function createSessionSave({
         break;
       }
     }
+    if (done.length > 0) persistPendingWindows();
     return done;
   }
 
@@ -457,6 +500,7 @@ export function createSessionSave({
         expect: records.length,
         at,
       });
+      persistPendingWindows();
     }
     try {
       await drainPendingWindows();

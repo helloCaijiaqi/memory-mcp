@@ -1,8 +1,14 @@
-# 顶层插件 entry（2026-11-29 媒体管道 v5）：对全部 agent 会话生效，与 preset 解耦。
+# 顶层插件 entry（2026-12-04 双插件合并：memory-preset bundle 同时承载 persona 与
+# preset 两个插件，一条 install 命令部署）——对全部 agent 会话生效。
 # entry 单一事实源 = 本文件——绝不字面追加 profile cordis.patch.yml（DSH 组装
 # 全拼接不去重，双写会双实例化）。config 归零：插件内联回环约定地址
 # http://127.0.0.1:7181，启动拉 /v1/bootstrap 取 secret/adapterId 后直调 memory-mcp。
-# order=2 排在 rolecard-persona（order=1，人格）之后——人格优先，规范随后。
+# name 前缀 = bundle 包名（profile node_modules junction 解析裸说明符）；section 注入
+# 顺序由插件内 config.order 决定（persona=1 人格段先行，preset=2 规范段随后），
+# 与本文件数组顺序无关。id 各自唯一（重复 id 会让 patch 定位覆盖）。
+- id: rolecard-persona
+  name: 'memory-preset/rolecard-persona.mjs'
+  config: {}
 - id: memory-preset
   name: 'memory-preset/memory-preset.mjs'
   config: {}

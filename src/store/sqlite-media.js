@@ -41,8 +41,8 @@ export function createMediaCollection({ db, usable, writable, prepare }) {
       'medPut',
       `INSERT INTO media_asset (id, session_id, platform, kind, source_path, hash, origin,
          send_hints, desc, tags, text_content, duration_ms, status, use_count, last_used_at,
-         phash, merged_into, is_sticker, favorited, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         phash, merged_into, is_sticker, favorited, identity_ref, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          session_id = excluded.session_id, platform = excluded.platform,
          kind = excluded.kind, source_path = excluded.source_path, hash = excluded.hash,
@@ -52,6 +52,7 @@ export function createMediaCollection({ db, usable, writable, prepare }) {
          use_count = excluded.use_count, last_used_at = excluded.last_used_at,
          phash = excluded.phash, merged_into = excluded.merged_into,
          is_sticker = excluded.is_sticker, favorited = excluded.favorited,
+         identity_ref = excluded.identity_ref,
          updated_at = excluded.updated_at
        `,
     ).run(
@@ -74,6 +75,7 @@ export function createMediaCollection({ db, usable, writable, prepare }) {
       r.mergedInto,
       r.isSticker ? 1 : 0,
       r.favorited ? 1 : 0,
+      r.identityRef,
       createdAt,
       r.updatedAt,
     );

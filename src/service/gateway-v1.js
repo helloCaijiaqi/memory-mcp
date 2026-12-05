@@ -12,6 +12,8 @@
 //   x-signature:  v1=<hex hmac_sha256(secret, ts + "\n" + nonce + "\n" + sha256(rawBody))>
 // 先对原始 body 做 sha256 再进 HMAC（与网关同一公式，签名计算与 body 大小无关）。
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+
 
 export class GatewayAuthError extends Error {
   constructor(message) {
@@ -134,12 +136,16 @@ const MEDIA_GUIDANCE_SECTION = {
     '【感官即自身】看图=你的眼睛在看，听语音=你的耳朵在听，发语音=你在开口说话。你的语言里只有「我看见/我没听清/我说个语音给你听」，不存在「解析」「识别队列」「合成任务」「解析完成」这类机械过程——对用户说话时绝不出现它们。',
     '- 【先听完/看完再回话（硬规则）】收到语音/图片但还没看到内容时，先等结果：语音用 chat_media_get(mediaId, wait=true) 等转写（本地识别几秒就绪）；图片用 chat_image_describe 等识别。等到了就正常接话。确实还没好（超时）就自然说「稍等，我看一下」结束回合——内容就绪后回复检查会带上，那时自然接上。**绝不回「没听清，再发一次」「看不清，再发一张」**：对方明明说了话/发了图，只是你还没听完看完——「没听清/看不清」只允许在解析确认失败之后说。',
     '- 【听语音直接接话】语音消息的回应 = 直接回应内容本身，像面对面听到人说话一样接话。禁止以「【听到了】」「我听到你说……」「你说的是……对吧」等确认语/复述开场——对方知道自己说了什么，复述转写文本是机器行为，不是聊天。转写模糊处就自然地问一句（「刚才那句没听太清，你说的是 xx 吗？」），也不要整段回放。',
+    '- 【看图认人（硬规则）】收到含人物/角色形象的图片时，若图片描述末尾带「（疑似身份：…）」或「（身份确认：…）」标注：疑似身份 → 必须先调 chat_self_look 对照自己的形象基准描述（发色/服饰/头饰等特征是否吻合），吻合才在回应中自然认下（「这是我呀」），不吻合就不认——绝不凭 desc 描述直接定论，也绝不向用户暴露「比对」「证据」这类机械词汇；身份确认 → 直接自然认下即可，无需再调工具。没有标注则不需要做任何身份判断。',
   ].join('\n'),
 };
 
 export function createGatewayV1({
-  mediaAnalyzer = null, voiceSynth = null, voiceBank = null, modelHub = null, auth, memory, recall, subject, sessionSave, media, logger } = {}) {
+  mediaAnalyzer = null, voiceSynth = null, voiceBank = null, modelHub = null, identity = null,
+  roleService = null, auth, memory, recall, subject, sessionSave, media, jobs = null, queryExpand = null, logger } = {}) {
   const log = logger ?? (() => {});
+
+
 
   // ── 工具面：chat_memory_* → 内部 service 方法（与 /api/* 同一实现，不复制业务）──
   // sessionKey 与 memory-mcp 的 sessionId 同为 platform:scope:id 三段式，可直接映射。
@@ -193,7 +199,32 @@ export function createGatewayV1({
       // 分段语义给出。整段缓冲 messages 形状见 service/session-save.js。
       const messages = Array.isArray(args?.messages) ? args.messages : [];
       if (messages.length === 0) throw new Error('chat_memory_save 需要 messages 数组（整段缓冲）');
-      return sessionSave.save({ sessionKey, messages, partial: args?.partial === true });
+      // 异步作业模式（2026-12-05 async-sync 移除）：唯一路径 = 提交即回 jobId，
+      // 后台串行提炼——save 内嵌 LLM（10~30s）撞网关 tool.call 8s 超时的解药
+      // （日志实证 255 次超时失败）。调用方经 chat_job_status 轮询终态取结果；
+      // 同窗口重提交幂等（summary:hash）。原同步分支已删（生产无调用方，
+      // 兼容由网关重提交自愈兜底）；jobs 未装配（存储降级）fail-fast——缓冲
+      // 留在网关退避重试，绝不静默丢。
+      if (!jobs) throw new Error('job-runner 未装配（检查 server.mjs）');
+      const { id } = jobs.submit(`save:${sessionKey}`,
+        () => sessionSave.save({ sessionKey, messages, partial: args?.partial === true }),
+        { payload: { sessionKey, count: messages.length, partial: args?.partial === true } },
+      );
+      return { ok: true, async: true, jobId: id, accepted: messages.length };
+    },
+
+    // ── 通用长任务确认节点（2026-12-05）────────────────────────────────────
+    // save 异步作业的第一个查询面；后续日志采集等长任务复用（作业提交方定义
+    // result 形状）。unknown 显式返回：作业不存在/已裁剪/服务重启丢——调用方
+    // 据此区分「还在跑」与「丢了要重提交」。
+    chat_job_status: async (args) => {
+      if (!jobs) throw new Error('job-runner 未装配（检查 server.mjs）');
+      const jobId = requireText(args?.jobId, 'jobId', 64);
+      const job = jobs.status(jobId);
+      if (!job) {
+        return { ok: false, unknown: true, jobId, note: '作业不存在/已被裁剪/服务重启丢失——按失败处理可重新提交' };
+      }
+      return { ok: true, ...job };
     },
     // ── 多媒体记忆层（media memory tier，2026-11-24）───────────────────────
     // 检索/直查/使用统计。媒体发送本体在网关侧（chat_media_send 内置 executor：
@@ -320,8 +351,8 @@ export function createGatewayV1({
       }
       const source = args?.source ? String(args.source).trim() : '';
       const refresh = args?.refresh === true;
-      if (source && !['saucenao', 'cloudflare', 'huggingFace'].includes(source)) {
-        return { ok: false, reason: 'unknown-source', mediaId: id, note: 'source 仅支持 saucenao / cloudflare / huggingFace（可用 chat_vision_sources 查询就绪状态）' };
+      if (source && !['saucenao', 'cloudflare', 'huggingFace', 'llm'].includes(source)) {
+        return { ok: false, reason: 'unknown-source', mediaId: id, note: 'source 仅支持 saucenao / cloudflare / huggingFace / llm（可用 chat_vision_sources 查询就绪状态）' };
       }
       if (!source && !refresh && asset.status === 'ready' && (asset.desc || asset.textContent)) {
         return { ok: true, mediaId: id, desc: asset.desc || asset.textContent, tags: asset.tags, cached: true };
@@ -353,6 +384,67 @@ export function createGatewayV1({
       if (!list) return { ok: false, reason: 'vision-svc-not-ready', note: 'vision-svc 未就绪，识图将走 LLM 兜底' };
       return { ok: true, sources: list, note: 'saucenao=动漫图匹配；cloudflare/huggingFace=通用照片描述；source 指定后强制仅用该源，失败不降级' };
     },
+    // ── 身份特征层（identity，2026-12-03）────────────────────────────────
+    // 自我形象认知：AI 收到疑似自己形象的图时取基准比对。机器层只给证据
+    // （phash 距离/特征标签/基准描述），「这图是不是我」的语义定论归 AI。
+    chat_self_look: async (_args, ctx) => {
+      if (!identity) throw new Error('身份特征层未装配（检查 server.mjs）');
+      const platform = String(ctx?.sessionKey ?? '').split(':')[0]?.toLowerCase() || 'qq';
+      const cur = identity.currentIdentity(platform);
+      if (!cur) return { ok: false, reason: 'no-self-identity', note: '当前平台没有已激活的自我形象——请操作者先注册（/api/identity/enroll-folder）' };
+      return {
+        ok: true,
+        identityId: cur.identityId,
+        baseDesc: cur.baseDesc,
+        alias: cur.alias,
+        featureTags: cur.featureTags,
+        ...(cur.voiceRole ? { voiceRole: cur.voiceRole } : {}),
+        imgs: (cur.imgs ?? []).filter((i) => i.phash || i.desc),
+        note: '基准形象（形象特征+别名）。与图片比对：phash 完全同源=confirmed；画风变体靠下面 baseDesc 的特征描述人工比对',
+      };
+    },
+    chat_identity_check: async (args, ctx) => {
+      if (!identity) throw new Error('身份特征层未装配（检查 server.mjs）');
+      if (!media) throw new Error('媒体服务未装配（检查 server.mjs）');
+      const id = String(args?.mediaId ?? '').trim();
+      if (!/^ma_[0-9a-f]{12}$/.test(id)) throw new Error('mediaId 必须是 ma_ 开头的 12 位十六进制占位符 id');
+      const asset = media.get(id);
+      if (!asset) throw new Error(`媒体资产不存在：${id}`);
+      const platform = String(ctx?.sessionKey ?? '').split(':')[0]?.toLowerCase() || 'qq';
+      // 已有 identityRef = 兜底队列 phash 自动比对已确认过，直接回显 + 附证据
+      if (asset.identityRef) {
+        const known = identity.get(platform, asset.identityRef);
+        return {
+          ok: true, mediaId: id, identityId: asset.identityRef,
+          isSelf: known?.kind === 'self', verdict: 'confirmed',
+          note: '该图已由自动身份比对确认过关联（phash 近邻）',
+          evidence: known ? { baseDesc: known.baseDesc, alias: known.alias, featureTags: known.featureTags } : null,
+        };
+      }
+      const hit = identity.match({
+        platform,
+        phash: asset.phash,
+        desc: asset.desc ?? '',
+        tags: Array.isArray(asset.tags) ? asset.tags : [],
+      });
+      return {
+        ok: true,
+        mediaId: id,
+        best: hit.best,
+        matches: hit.matches,
+        ...(hit.best ? {} : { note: '没有候选命中——该图与已知身份特征不匹配。机器层只能给 phash/标签证据；画风变体的语义比对请对照 chat_self_look 的基准描述自行定论' }),
+      };
+    },
+    // ── 内部工具（不进 TOOL_MANIFEST / AI 工具面，2026-12-03 身份特征体系）──────
+    // toolsCall 按 tools Map 分发（不查清单），gateway 经 HMAC tool.call 可达——
+    // rolecard 注册/切换时 gateway 代发落身份特征：幂等 enroll + self_ 自动激活。
+    // 身份层是内部机制，AI 不直接增删身份，所以不进清单。无图集降级为纯文字基准。
+    chat_identity_enroll: async (args) => {
+      if (!identity) throw new Error('身份特征层未装配（检查 server.mjs）');
+      const folder = String(args?.folder ?? '').trim();
+      if (folder && fs.existsSync(folder)) return identity.enrollFromFolder(args);
+      return identity.register(args);
+    },
     // 主动开口说话（voice-synth 工具面，2026-11-25）：文本 → 克隆音色合成语音
     // 入 voice_lib。异步任务：立即返回 mediaId(status=synthesizing)，合成完成后
     // ready，再用 chat_voice_send 发送（未 ready 走既有 E_NOT_READY 降级）。
@@ -360,10 +452,16 @@ export function createGatewayV1({
       if (!voiceSynth) throw new Error('语音合成 worker 未装配（检查 server.mjs）');
       const text = String(args?.text ?? '').trim();
       if (!text) throw new Error('text 必填：要说的话');
+      // 音色匹配归并（2026-12-03 身份特征体系；2026-12-04 并入后加当前卡名层）：
+      // 显式 role → 身份层 voiceRole（按平台）→ 当前角色卡名（全局单值，覆盖
+      // 未注册身份的平台如 wx——原 gateway voicePersonaProvider 注入链退役后由
+      // 此层接管）→ personaKeywords 匹配（voice-synth 内建）。
+      const platform = String(ctx?.sessionKey ?? '').split(':')[0]?.toLowerCase() || 'qq';
+      const selfIdentity = !args?.role && identity ? identity.currentIdentity(platform) : null;
       const result = await voiceSynth.submit({
         text,
         sessionId: requireText(ctx?.sessionKey, 'sessionKey'),
-        role: args?.role,
+        role: args?.role ?? selfIdentity?.voiceRole ?? roleService?.current() ?? undefined,
         emotion: args?.emotion,
         personaKeywords: args?.personaKeywords,
       });
@@ -405,13 +503,13 @@ export function createGatewayV1({
       const notes = {
         'source-missing': '源文件已不在：语音源文件转写后只暂存 3 天（inbox），请用近期语音归档',
         'prompt-text-required': 'promptText 必填：参考音频里说的那句话（GPT-SoVITS 克隆需要文本对齐）',
-        'voice-lib-not-configured': '音色库未配置（audios/[角色]/config.json）',
+        'voice-lib-not-configured': '音色库未配置（roles/[角色]/audio/config.json）',
         'role-required': 'role 必填：归档到哪个角色',
       };
       if (!result.ok) return { ok: false, reason: result.reason, note: notes[result.reason] ?? '归档失败' };
       return { ok: true, mediaId: id, role: result.role, emotion: result.emotion, ref: result.ref };
     },
-    chat_memory_recall: (args, ctx) => {
+    chat_memory_recall: async (args, ctx) => {
       if (!recall) throw new Error('recall 服务未装配（检查 server.mjs）');
       const sessionKey = requireText(ctx?.sessionKey, 'sessionKey');
       // subjectId 支持按名字解析（subject 身份层：群名片 → 全局昵称）；解析不到
@@ -420,9 +518,20 @@ export function createGatewayV1({
       if (subjectId && subject) {
         subjectId = subject.resolve({ sessionId: sessionKey, alias: subjectId }) ?? subjectId;
       }
+      const rawText = String(args.text ?? '');
+      // 查询扩展（2026-12-05）：问句整串子串检索几乎必败（「我晚饭喜欢吃什么」↔
+      // 原文「是牛肉面」无词面交集）——queryExpand（LLM 装配）把问句扩成检索词集
+      // 多词逐查；失败/未装配回退原句（行为同前）。
+      let expanded = [];
+      if (queryExpand && rawText.trim()) {
+        try { expanded = await queryExpand(rawText); } catch (error) {
+          log(`recall 查询扩展失败（回退原句）：${error?.message ?? error}`);
+        }
+      }
       return recall.recall({
         sessionId: sessionKey,
-        text: String(args.text ?? ''),
+        text: rawText,
+        texts: Array.isArray(expanded) ? expanded : [],
         kinds: args.kinds,
         subjectId,
         limit: args.limit,
@@ -448,6 +557,34 @@ export function createGatewayV1({
         mode: args.mode,
         sessionId: requireText(ctx?.sessionKey, 'sessionKey'),
       });
+    },
+
+    // ── 角色卡工具（2026-12-04 rolecard-mcp 并入 memory）──────────────────────
+    // render 是 decorator（DSH persona 插件每回合拉取拼人格段）；list/detail/switch
+    // 是 console 专用（登记声明不带 isAgentTool → 不进模型面）。
+    chat_role_render: (args) => {
+      if (!roleService) throw new Error('角色卡服务未装配（检查 server.mjs）');
+      const { blocks, truncated } = roleService.render(args);
+      return {
+        sections: (blocks ?? []).map((b) => ({ name: b.name, text: b.text, priority: 80 })),
+        epoch: null,
+        ...(truncated ? { note: '人格段超限已截断' } : {}),
+      };
+    },
+    chat_role_list: () => {
+      if (!roleService) throw new Error('角色卡服务未装配（检查 server.mjs）');
+      return { roles: roleService.list(), current: roleService.current() };
+    },
+    chat_role_detail: (args) => {
+      if (!roleService) throw new Error('角色卡服务未装配（检查 server.mjs）');
+      return roleService.get({ name: args?.name });
+    },
+    chat_role_switch: async (args) => {
+      if (!roleService) throw new Error('角色卡服务未装配（检查 server.mjs）');
+      // 纯切卡（2026-12-04 口径）：身份特征初始化不挂切卡——唯一入口是管理页
+      // 「提炼身份」按钮（POST /admin/api/roles/:name/enroll-identity）。
+      const { current } = roleService.setCurrent({ name: args?.name });
+      return { current };
     },
   };
 
@@ -488,7 +625,8 @@ export function createGatewayV1({
   const TOOL_MANIFEST = [
     { name: 'chat_memory_get', role: 'decorator', description: '按会话与对话对象渲染长期记忆为管线注入块（identity 高优先级）', inputSchema: { type: 'object' } },
     { name: 'chat_media_preset', role: 'decorator', description: '媒体规范预设段（memory-preset DSH 插件 system 层拉取；无会话依赖，media 未装配返回空）', inputSchema: { type: 'object' } },
-    { name: 'chat_memory_save', role: 'tool', description: '会话缓冲落库：规整消息、窗口哈希幂等、LLM 自动提取摘要/画像/关系', inputSchema: { type: 'object' } },
+    { name: 'chat_memory_save', role: 'tool', description: '会话缓冲落库（唯一路径=异步作业）：规整消息、窗口哈希幂等、LLM 自动提取摘要/画像/关系。提交即回 jobId（内部提炼耗时 10-30s，用 chat_job_status 轮询终态取结果）', inputSchema: { type: 'object' } },
+    { name: 'chat_job_status', role: 'tool', description: '查询异步作业状态（通用长任务确认节点；unknown=作业不存在/已裁剪/重启丢失，按失败处理可重提交）。done 时 result 即作业产出（save 作业=落地计数摘要）', inputSchema: { type: 'object', properties: { jobId: { type: 'string', description: '异步作业提交时返回的 jobId（job_ 开头）' } }, required: ['jobId'] } },
     { name: 'chat_memory_recall', role: 'tool', description: '检索历史记忆与原始消息。用法：text=话题关键词（如「聚会」「旅行」）；subjectId=可选，按聊天对象过滤（群聊传某人名片/昵称，私聊传对方昵称或QQ号——会自动解析为稳定身份，解析不到按原样处理）。两者可组合：text+subjectId=「某人关于某话题的记忆」；只传 text=全会话检索（返回条目含说话人字段，可自行甄别是谁）；只传 subjectId=该对象的记忆时间线。查某人说过什么、某人的偏好/旧事时务必带上 subjectId', inputSchema: { type: 'object', properties: { text: { type: 'string', description: '话题关键词（必传建议）' }, subjectId: { type: 'string', description: '可选，聊天对象：群名片/昵称/QQ号，按此人过滤记忆与原文' }, kinds: { type: 'array', items: { type: 'string' }, description: '可选，记忆类型过滤' }, limit: { type: 'number', description: '可选，返回条数上限' } } } },
     { name: 'chat_memory_record', role: 'tool', description: '写入单条长期记忆（显式「记住某件事」路径）', inputSchema: { type: 'object', properties: { content: { type: 'string', description: '记忆内容（一句完整陈述，如「小六喜欢奶茶」）' }, kind: { type: 'string', enum: ['episodic', 'semantic', 'relation', 'emotion'], description: '记忆类型：episodic=事件、semantic=事实/偏好、relation=关系、emotion=情绪' }, subjectId: { type: 'string', description: '可选，关于谁（群名片/昵称/QQ号，自动解析）' }, category: { type: 'string', description: '可选，自定义分类标签' }, importance: { type: 'number', description: '可选，重要度 0-10（越高越难衰减）' } }, required: ['content'] } },
     { name: 'chat_memory_forget', role: 'tool', description: '删除指定的长期记忆条目', inputSchema: { type: 'object' } },
@@ -498,11 +636,17 @@ export function createGatewayV1({
     { name: 'chat_media_record', role: 'tool', description: '登记多媒体资产（网关实时旁路：hashId→fileRef/url 指导清单，幂等）', inputSchema: { type: 'object' } },
     { name: 'chat_media_note', role: 'tool', description: '回写媒体认知：对看过的媒体直接修正描述/标签（mediaId 必须已存在）。与 chat_image_describe 换源重识互补：重识=机器换途径再猜，本工具=直接定论', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$', description: '媒体资产 id（占位符 [图片|ma_xxx] 中的 ma_xxx）' }, desc: { type: 'string', description: '修正后的描述' }, tags: { type: 'array', items: { type: 'string' }, description: '修正后的标签列表' }, textContent: { type: 'string', description: '语音/文字类媒体的转写文本修正' } }, required: ['mediaId'] } },
     { name: 'chat_media_favorite', role: 'tool', description: '收藏/取消收藏媒体：收藏后文件与记录永久保留，豁免定期清退（清退窗口：图片 30 天/语音 3-7 天；懒清退即源文件真缺失时不豁免）。对用户明确表示要保留、或语义上值得长期留存的图片/音频调用；favorite:false 取消', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, favorite: { type: 'boolean', description: 'true=收藏（默认），false=取消' } }, required: ['mediaId'] } },
-    { name: 'chat_image_describe', role: 'tool', description: '用眼睛看图：vision 看图返回描述并回写详情表（仅支持图片；ready 直接返回已看到的描述；超时降级后台继续看）。消息文本里的 [图片|ma_xxx] 占位符中 ma_xxx 即本工具的 mediaId。可选 source 强制换种看法（saucenao=动漫图匹配 / cloudflare|huggingFace=通用照片描述，失败不降级）、refresh 忽略已有认知重新看——是否需要由你根据对话语义自主判断（重看结果覆盖旧认知；可用 chat_vision_sources 查各源就绪与配额）。看的过程是内部机制：对用户只呈现最终「看到了什么」', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, source: { type: 'string', enum: ['saucenao', 'cloudflare', 'huggingFace'], description: '强制仅用该识图源（跳过缓存与降级链）' }, refresh: { type: 'boolean', description: 'true=忽略缓存强制重新识别' } }, required: ['mediaId'] } },
+    { name: 'chat_image_describe', role: 'tool', description: '用眼睛看图：vision 看图返回描述并回写详情表（仅支持图片；ready 直接返回已看到的描述；超时降级后台继续看）。消息文本里的 [图片|ma_xxx] 占位符中 ma_xxx 即本工具的 mediaId。可选 source 强制换种看法（saucenao=动漫图匹配 / cloudflare|huggingFace=通用照片描述 / llm=主模型高质量识图（cloudflare 结果可疑时用它换种看法），失败不降级）、refresh 忽略已有认知重新看——是否需要由你根据对话语义自主判断（重看结果覆盖旧认知；可用 chat_vision_sources 查各源就绪与配额）。看的过程是内部机制：对用户只呈现最终「看到了什么」', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$' }, source: { type: 'string', enum: ['saucenao', 'cloudflare', 'huggingFace', 'llm'], description: '强制仅用该识图源（跳过缓存与降级链）' }, refresh: { type: 'boolean', description: 'true=忽略缓存强制重新识别' } }, required: ['mediaId'] } },
     { name: 'chat_vision_sources', role: 'tool', description: '查询可用识图源清单：各源名称、就绪状态、当日配额余量（配合 chat_image_describe 的 source 参数使用）', inputSchema: { type: 'object' } },
+    { name: 'chat_self_look', role: 'tool', description: '照镜子：取自我形象基准（identityId+形象特征描述+别名+基准图集 phash/描述）。当群里有人发疑似你形象的图（如大肥鱼/鲸鱼娘梗图）、被问「你长什么样」、或需要判断一张图画的是不是你时，先用本工具取基准，再对照图片描述（chat_image_describe）判断：特征吻合=是你的形象/二创；不符=别认。有自我标志的身份永不被遗忘删除', inputSchema: { type: 'object' } },
+    { name: 'chat_identity_check', role: 'tool', description: '身份比对：判断一张图片与已知身份（你自己或群友的画像形象）是否一致。返回 matches（verdict: confirmed=phash 同图/同源秒判；candidate=特征标签/描述重叠，需你语义定论）与证据（基准描述/别名/特征标签）。verdict=candidate 时结合 chat_self_look 的基准描述做最终判断，可用 chat_media_note 把结论回写进媒体认知', inputSchema: { type: 'object', properties: { mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$', description: '要鉴定的媒体 id（占位符 [图片|ma_xxx] 的 ma_xxx）' } }, required: ['mediaId'] } },
     { name: 'chat_voice_synthesize', role: 'tool', description: '开口说话：把要说的话用克隆音色合成为语音（异步：提交后像在酝酿开口，约半分钟；role+emotion 指定音色与情绪，可先用 chat_voice_bank_list 查可用角色；不传 role 时网关自动按当前人设角色卡匹配音色）。mediaId/status 是内部凭据，绝不向用户提及合成过程——说出口（chat_voice_send）才算「说了」', inputSchema: { type: 'object', properties: { text: { type: 'string', description: '要说的话（口语自然句）' }, role: { type: 'string', description: '可选，音色角色名（chat_voice_bank_list 可查；不传=按当前人设匹配）' }, emotion: { type: 'string', description: '可选，情绪（该角色支持的情绪集见 chat_voice_bank_list）' }, personaKeywords: { type: 'string', description: '可选，人设关键词（辅助自动匹配音色）' } }, required: ['text'] } },
     { name: 'chat_voice_bank_list', role: 'tool', description: '查询音色库：可用角色、人设关键词、各角色支持的情绪集', inputSchema: { type: 'object' } },
     { name: 'chat_voice_bank_add', role: 'tool', description: '音色归档：把一条已转写的语音登记为某角色某情绪的克隆参考音频（语音源文件只暂存 3 天，尽快归档）', inputSchema: { type: 'object' } },
+    { name: 'chat_role_render', role: 'decorator', description: '人格段渲染（DSH persona 插件每回合拉取；console 切卡后自动生效）', inputSchema: { type: 'object' } },
+    { name: 'chat_role_list', role: 'tool', description: '角色卡清单：可用角色与当前角色（console 专用，登记不带 isAgentTool → 不进模型面）', inputSchema: { type: 'object' } },
+    { name: 'chat_role_detail', role: 'tool', description: '角色卡详情：卡原文+字数统计+imgFolder（console 专用）', inputSchema: { type: 'object' } },
+    { name: 'chat_role_switch', role: 'tool', description: '切换当前角色卡（成功后自动同步身份特征：img/ 图集 enroll + voiceRole 落库；console 专用）', inputSchema: { type: 'object' } },
   ];
 
   const endpoints = new Map([

@@ -14,6 +14,8 @@ import { createMediaService } from '../src/service/media-service.js';
 import { createMediaAnalyzer } from '../src/service/media-analyzer.js';
 import { createLlmProvider } from '../src/llm-provider.js';
 import { createMediaModelAdapter } from '../src/service/model-supervisor.js';
+// 真实样图（phash 解码需要真图——假 bytes 会抛内存异常导致 hash=null 跳过身份比对）
+const SAMPLE_IMG = path.resolve('C:/memory-mcp/roles/鲸鱼娘/img/deepseek娘.png');
 
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-mcp-media-anlz-'));
 const SID = 'qq:private:398102999';
@@ -269,4 +271,116 @@ test('vision-svc 未命中 → 落回 LLM vision 兜底，标注 via-llm-fallbac
     mock.close();
     close();
   }
+});
+
+
+/** mock identity：match 返回宽松触发候选（verdict=trigger），judgeIdentity 行为按参数注入。 */
+function makeIdentityMock({ judge, judgeIdentity } = {}) {
+  judge = judgeIdentity ?? judge;
+  return {
+    match: () => ({ best: { verdict: 'trigger', identityId: 'self_鲸鱼娘' }, matches: [{ identityId: 'self_鲸鱼娘', kind: 'self', verdict: 'trigger', overlap: 2, distance: 25, baseDesc: '蓝白鲸鱼', alias: ['鲸鱼娘'], featureTags: ['蓝色头发'] }] }),
+    judgeIdentity: judge,
+  };
+}
+
+test('身份语义判别：触发器命中 + judge 置信 >=0.7 → identityRef 落库 + desc 附身份确认', async () => {
+  const { service, mediaDir, close } = await open();
+  const img = path.join(mediaDir, 'judge.png');
+  fs.copyFileSync(SAMPLE_IMG, img);
+  const mock = await startLlmMock({ visionJson: '{"desc":"蓝发女孩穿校服","tags":["photo"]}' });
+  const identity = makeIdentityMock({
+    judgeIdentity: async ({ candidates }) => {
+      assert.equal(candidates[0].identityId, 'self_鲸鱼娘');
+      assert.equal(candidates[0].featureTags[0], '蓝色头发', '候选带基准供语义比对');
+      return { identityId: 'self_鲸鱼娘', matched: true, confidence: 0.9, reason: '发色服饰与基准吻合' };
+    },
+  });
+  try {
+    await service.ensureAssets({ sessionId: SID, media: [{ id: mk('1'), kind: 'image', fileRef: img, ref: 'https://x/j.png' }] });
+    const analyzer = createMediaAnalyzer({ service, llm: makeLlm(mock.url, { vision: { enabled: true, model: 'vl', timeoutMs: 3000 } }), identity, logger: () => {} });
+    const r = await analyzer.analyzeOne(service.get(mk('1')));
+    assert.equal(r.ok, true);
+    const row = service.get(mk('1'));
+    assert.equal(row.identityRef, 'self_鲸鱼娘', '语义确认写 identityRef');
+    assert.ok(row.desc.includes('身份确认：self_鲸鱼娘'), `desc 附身份确认标注，实际 ${row.desc}`);
+    assert.ok(row.desc.includes('发色服饰与基准吻合'), '标注带判别理由');
+  } finally {
+    mock.close();
+    close();
+  }
+});
+
+test('身份语义判别：judge 否决 → 不标注；judge 失败 → 回退（trigger 级不标注）', async () => {
+  const { service, mediaDir, close } = await open();
+  const img1 = path.join(mediaDir, 'no1.png');
+  const img2 = path.join(mediaDir, 'no2.png');
+  fs.copyFileSync(SAMPLE_IMG, img1);
+  fs.copyFileSync(SAMPLE_IMG, img2);
+  const mock = await startLlmMock({ visionJson: '{"desc":"一只卡通的蓝色机器猫","tags":["photo"]}' });
+  const rejected = makeIdentityMock({
+    judgeIdentity: async () => ({ identityId: null, matched: false, confidence: 0.2, reason: '机器猫与鲸鱼娘不吻合' }),
+  });
+  const noJudge = makeIdentityMock({
+    judgeIdentity: async () => { throw new Error('语义判别未装配'); },
+  });
+  try {
+    await service.ensureAssets({ sessionId: SID, media: [
+      { id: mk('2'), kind: 'image', fileRef: img1, ref: 'https://x/k.png' },
+      { id: mk('3'), kind: 'image', fileRef: img2, ref: 'https://x/l.png' },
+    ] });
+    const a1 = createMediaAnalyzer({ service, llm: makeLlm(mock.url, { vision: { enabled: true, model: 'vl', timeoutMs: 3000 } }), identity: rejected, logger: () => {} });
+    await a1.analyzeOne(service.get(mk('2')));
+    const row1 = service.get(mk('2'));
+    assert.equal(row1.identityRef, null, '否决不写 identityRef');
+    assert.ok(!row1.desc.includes('疑似身份') && !row1.desc.includes('身份确认'), `LLM 否决后 desc 无标注，实际 ${row1.desc}`);
+    const a2 = createMediaAnalyzer({ service, llm: makeLlm(mock.url, { vision: { enabled: true, model: 'vl', timeoutMs: 3000 } }), identity: noJudge, logger: () => {} });
+    await a2.analyzeOne(service.get(mk('3')));
+    const row2 = service.get(mk('3'));
+    assert.ok(!row2.desc.includes('疑似身份'), `judge 失败时 trigger 级不给疑似标注（回退只认 candidate），实际 ${row2.desc}`);
+  } finally {
+    mock.close();
+    close();
+  }
+});
+
+
+test('身份比对：人物信号词 → all=true 全身份进判别（零重叠也触发 judge）', async () => {
+  const { service, mediaDir, close } = await open();
+  const img = path.join(mediaDir, 'sig.png');
+  fs.copyFileSync(SAMPLE_IMG, img);
+  const mock = await startLlmMock({ visionJson: '{"desc":"一个穿着女仆装的女孩站在房间里","tags":["photo"]}' });
+  let matchArgs = null;
+  const identity = {
+    match: (args) => { matchArgs = args; return { best: { verdict: 'trigger', identityId: 'self_鲸鱼娘' }, matches: [{ identityId: 'self_鲸鱼娘', kind: 'self', verdict: 'trigger', overlap: 0, distance: null, baseDesc: '蓝白鲸鱼', alias: ['鲸鱼娘'], featureTags: ['蓝色头发'] }] }; },
+    judgeIdentity: async () => ({ identityId: 'self_鲸鱼娘', matched: true, confidence: 0.85, reason: '女仆装与基准吻合' }),
+  };
+  try {
+    await service.ensureAssets({ sessionId: SID, media: [{ id: mk('4'), kind: 'image', fileRef: img, ref: 'https://x/s.png' }] });
+    const analyzer = createMediaAnalyzer({ service, llm: makeLlm(mock.url, { vision: { enabled: true, model: 'vl', timeoutMs: 3000 } }), identity, logger: () => {} });
+    const r = await analyzer.analyzeOne(service.get(mk('4')));
+    assert.equal(r.ok, true);
+    assert.equal(matchArgs.all, true, '人物信号 → all=true');
+    const row = service.get(mk('4'));
+    assert.equal(row.identityRef, 'self_鲸鱼娘', '语义确认写 identityRef');
+  } finally { mock.close(); close(); }
+});
+
+test('身份比对：非人物图（风景/物品）零触发 → 无标注无 judge 调用', async () => {
+  const { service, mediaDir, close } = await open();
+  const img = path.join(mediaDir, 'plain.png');
+  fs.copyFileSync(SAMPLE_IMG, img);
+  const mock = await startLlmMock({ visionJson: '{"desc":"一张床上的鲸鱼形状枕头","tags":["photo"]}' });
+  let judgeCalls = 0;
+  const identity = {
+    match: (args) => ({ best: null, matches: [] }),
+    judgeIdentity: async () => { judgeCalls += 1; return { matched: false, confidence: 0, reason: 'no-trigger' }; },
+  };
+  try {
+    await service.ensureAssets({ sessionId: SID, media: [{ id: mk('5'), kind: 'image', fileRef: img, ref: 'https://x/p.png' }] });
+    const analyzer = createMediaAnalyzer({ service, llm: makeLlm(mock.url, { vision: { enabled: true, model: 'vl', timeoutMs: 3000 } }), identity, logger: () => {} });
+    await analyzer.analyzeOne(service.get(mk('5')));
+    assert.equal(judgeCalls, 0, 'matches 空不进 judge');
+    const row = service.get(mk('5'));
+    assert.ok(!row.desc.includes('疑似身份') && !row.desc.includes('身份确认'), '无标注');
+  } finally { mock.close(); close(); }
 });

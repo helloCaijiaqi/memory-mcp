@@ -231,6 +231,11 @@ export function createMediaModelAdapter({ llm, hub } = {}) {
     // analyzer 读取 libDir 定位音频文件
     config: llm?.config ?? {},
     /** 主文本模型直通（analyzer keep/skip 语义筛选与摘要共用主 LLM，非识图） */
+    get embeddingEnabled() { return Boolean(llm?.embeddingEnabled); },
+    /** embeddings 直通（预留：认人向量触发器；未配置返回 null） */
+    async embed(args = {}) {
+      return llm?.embed?.(args) ?? null;
+    },
     async complete(args = {}) {
       return llm?.complete?.(args) ?? null;
     },
@@ -241,6 +246,13 @@ export function createMediaModelAdapter({ llm, hub } = {}) {
      * 返回 null 由上层报错——换源重试由调用方语义决定（2026-11-26）。
      */
     async vision(args = {}) {
+      // source='llm'（2026-12-05 换源重析）：跳过 vision-svc 直走 llm.vision（glm
+      // 主模型识图）——cloudflare 通道有幻觉（误识别画面元素）+无 tags 产出，admin
+      // 重析与 gateway 指定源需要一条高质量兜底路。失败不落回（换源语义同 2026-11-26）。
+      if (args?.source === 'llm' && args?.imageBase64) {
+        const text = await llm?.vision?.(args) ?? null;
+        return text ? { text, source: 'llm-fallback' } : null;
+      }
       if (args?.source && hub?.visionReady && args?.imageBase64) {
         const out = await hub.recognize({
           imageBase64: args.imageBase64,

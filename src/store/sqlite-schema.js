@@ -8,7 +8,7 @@
 // 为什么不用 SCHEMA 改表：SCHEMA 靠 IF NOT EXISTS 执行，对「表已存在但缺列」完全无效，
 // 老库会静默缺列（写入报错或字段丢失），这类问题在生产上极难定位。
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memory (
@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS media_asset (
   merged_into  TEXT NOT NULL DEFAULT '',
   is_sticker   INTEGER NOT NULL DEFAULT 0,
   favorited    INTEGER NOT NULL DEFAULT 0,
+  identity_ref TEXT,
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
@@ -430,6 +431,17 @@ export const MIGRATIONS = [
       `ALTER TABLE media_asset DROP COLUMN ref`,
     ],
   },
+  {
+    version: 9,
+    statements: [
+      // --- 身份关联标记（2026-12-04 落库断点修复）：confirmed 命中后 updateDesc 写入的
+      //     identityRef 此前被 store 层剥掉（内存即丢），补列贯通。可空——仅识图 confirmed
+      //     命中的资产行有值；不建索引（retention/召回均为内存全行过滤，无 SQL 查询点）。
+      //     清退口径（2026-12-04 用户确认）：identityRef 资产不豁免清退，超龄照清——
+      //     身份认知样本源是特征库（roles/<名>/identity/），媒体资产只是识图历史。
+      `ALTER TABLE media_asset ADD COLUMN identity_ref TEXT`,
+    ],
+  },
 ];
 
 function parseIdList(value) {
@@ -662,6 +674,7 @@ export function mediaFromRow(row) {
     mergedInto: row.merged_into ?? '',
     isSticker: row.is_sticker === 1,
     favorited: row.favorited === 1,
+    identityRef: row.identity_ref ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

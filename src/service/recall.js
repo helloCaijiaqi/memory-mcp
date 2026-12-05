@@ -241,7 +241,7 @@ export function createRecallRouter({ store, backends = [], config = {}, mediaRen
      *   'platform'      —— 只查当前平台（默认；请求跨平台但未开启时也落在这里，并置 downgraded）
      *   'cross-platform' —— 显式开启后跨平台查
      */
-    recall({ sessionId, text = '', platforms, kinds, subjectId, since, until, limit, now } = {}) {
+    recall({ sessionId, text = '', texts, platforms, kinds, subjectId, since, until, limit, now } = {}) {
       const sid = normalizeSessionId(sessionId);
       const platform = parseSessionId(sid).platform;
       const requested = normalizePlatforms(platforms);
@@ -252,33 +252,53 @@ export function createRecallRouter({ store, backends = [], config = {}, mediaRen
       const scope = effective.length > 1 || effective.some((item) => item !== platform) ? 'cross-platform' : 'platform';
       const maxRows = clampInt(limit ?? cfg.maxRows, 1, 50, cfg.maxRows);
 
+      // 查询词集（2026-12-05）：问句整串在 trigram 短语/子串匹配下几乎必败（「我晚饭
+      // 喜欢吃什么」↔ 原文「是牛肉面」无词面交集）——上游（gateway 装配 LLM queryExpand）
+      // 把问句扩成检索词集后经 texts 传入，多词逐查合并去重；未传 texts 时行为同单查询。
+      const queryText = String(text ?? '').trim();
+      const wordList = [];
+      for (const item of [queryText, ...(Array.isArray(texts) ? texts : [])]) {
+        const word = String(item ?? '').trim().slice(0, 40);
+        if (word && !wordList.includes(word) && wordList.length < 6) wordList.push(word);
+      }
+
       let rows = [];
       const attempts = [];
       for (const name of backendNames()) {
         const candidate = registry.get(name);
         if (!isAvailable(candidate)) continue;
-        const out = candidate.search({
-          sessionId: sid,
-          platform,
-          platforms: effective,
-          text,
-          kinds,
-          subjectId,
-          since,
-          until,
-          limit: maxRows * 2,
-          now,
-        });
-        if (!out) continue;
-        rows = Array.isArray(out.rows) ? out.rows : [];
-        attempts.push({ name: candidate.name, strategy: out.strategy ?? 'scan', count: rows.length });
-        // 有结果就停：后面的后端只是兜底，不是「多路融合」——融合会把延迟与不确定性一起带进来。
+        for (const query of wordList) {
+          const out = candidate.search({
+            sessionId: sid,
+            platform,
+            platforms: effective,
+            text: query,
+            kinds,
+            subjectId,
+            since,
+            until,
+            limit: maxRows * 2,
+            now,
+          });
+          if (!out) continue;
+          attempts.push({ name: candidate.name, strategy: out.strategy ?? 'scan', count: Array.isArray(out.rows) ? out.rows.length : 0, query });
+          for (const row of Array.isArray(out.rows) ? out.rows : []) rows.push(row);
+        }
+        // 词集在本后端全部查完再判停：后面的后端只是兜底，不是「多路融合」。
         if (rows.length) break;
       }
+      // 多词合并去重（同一行可能被多个词命中），排序沿用命中分。
+      const seenRows = new Set();
+      rows = rows.filter((row) => {
+        const key = row.row?.id ?? row.msgId ?? `${row.layer}:${row.content}`;
+        if (seenRows.has(key)) return false;
+        seenRows.add(key);
+        return true;
+      }).sort(compareHits);
       // 没有结果时也要如实回答「查过哪一路、用的什么策略」，否则调用方分不清「没查到」和「没查」。
       const used = attempts.at(-1) ?? null;
       const backend = used?.name ?? null;
-      const strategy = used?.strategy ?? 'unavailable';
+      const strategy = used ? worstStrategy(new Set(attempts.map((a) => a.strategy))) : 'unavailable';
 
       const total = rows.length;
       const kept = rows.slice(0, maxRows);

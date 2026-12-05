@@ -3,9 +3,13 @@
 // 字段白名单是硬约束：摘要模型输出越界字段一律丢弃并告警 —— 宁可少写，不写错。
 // 与 relation 的分工（冲突时渲染层 relation 赢）：profile 描述倾向（性格/说话
 // 风格/口头禅/禁忌/关系定位），relation 记录事实（称呼/生日/情绪/禁忌条目）。
-export const PROFILE_FIELDS = Object.freeze(['personality', 'speakingStyle', 'catchphrases', 'taboos', 'relation']);
+// identityRef（2026-12-03 身份特征体系）：指向身份特征文件（identity-service 特征层的
+// identityId，即 <mediaDir>/<platform>/role/<identityId>.json 的文件名）——画像与视觉
+// 身份互链的字段：摘要模型从对话推断「这个人长什么样/是哪个形象」时可写；渲染层把
+// 身份基准描述注入 prompt。identity-service 同名字段为权威源，此处只存引用。
+export const PROFILE_FIELDS = Object.freeze(['personality', 'speakingStyle', 'catchphrases', 'taboos', 'relation', 'identityRef']);
 
-const TEXT_LIMITS = { personality: 500, speakingStyle: 500, relation: 300 };
+const TEXT_LIMITS = { personality: 500, speakingStyle: 500, relation: 300, identityRef: 128 };
 const LIST_FIELDS = new Set(['catchphrases', 'taboos']);
 const LIST_MAX = 20;
 const LIST_ITEM_MAX = 80;

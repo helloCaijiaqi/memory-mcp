@@ -18,15 +18,17 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sticker-store-'));
 const store = await openStore({ dir });
 const media = createMediaService({ store, config: { mediaDir: path.join(dir, 'media') } });
 
-// ---------- 0) v6 迁移：新列存在，favorited 已删（node:sqlite 只读直开库文件验证） ----------
+// ---------- 0) v6 迁移：新列存在（node:sqlite 只读直开库文件验证） ----------
 {
   const { DatabaseSync } = await import('node:sqlite');
   const raw = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const cols = raw.prepare(`SELECT name FROM pragma_table_info('media_asset')`).all().map((r) => r.name);
   for (const col of ['phash', 'merged_into', 'is_sticker']) assert.ok(cols.includes(col), `v6 列存在：${col}`);
-  assert.ok(!cols.includes('favorited'), 'favorited 列已删（表内即收藏）');
+  // favorited 存在（2026-12-03 修正过期断言）：v7 清退语义重设计把 favorited 恢复为
+  // 豁免标识（setFavorite/chat_media_favorite 活跃使用），「表内即收藏」设想未落地。
+  assert.ok(cols.includes('favorited'), 'favorited 列存在（v7 清退豁免标识）');
   const idx = raw.prepare(`SELECT name FROM sqlite_master WHERE type='index'`).all().map((r) => r.name);
-  assert.ok(!idx.includes('idx_media_fav'), 'idx_media_fav 索引已删');
+  assert.ok(idx.includes('idx_media_fav'), 'idx_media_fav 索引存在');
   raw.close();
 }
 

@@ -45,6 +45,26 @@ test('召回：中文关键词既能走 FTS5 也能落 LIKE，策略如实透传
   }
 });
 
+test('召回：texts 多词逐查合并去重——词面鸿沟场景（晚饭↔是牛肉面）', async () => {
+  const { memory, recall, close } = await fixture();
+  try {
+    memory.append({ sessionId: SESSION, tier: 'long', kind: 'semantic', subjectId: '398102999', content: '398102999 喜欢吃牛肉面（晚饭/正餐偏好）' });
+    // 单查询（整句）：子串检索无词面交集 → 0 行（现状缺陷场景）
+    const single = recall.recall({ sessionId: SESSION, text: '我晚饭喜欢吃什么' });
+    assert.equal(single.rows.length, 0, "原句「我晚饭喜欢吃什么」对「喜欢吃牛肉面」子串不命中");
+    // 扩展词集（LLM queryExpand 产出）：多词逐查合并，任一词命中即召回
+    const multi = recall.recall({ sessionId: SESSION, text: '我晚饭喜欢吃什么', texts: ['晚饭', '喜欢吃', '牛肉面'] });
+    assert.equal(multi.rows.length, 1, "扩展词「喜欢吃/牛肉面」命中记忆行");
+    assert.ok(multi.rows[0].content.includes('牛肉面'), '召回内容正确');
+    assert.ok(multi.strategy === 'fts5' || multi.strategy === 'like', '策略如实透传');
+    // 原句重复/空串去重：texts 含原句与空串不炸不重复
+    const dedup = recall.recall({ sessionId: SESSION, text: '牛肉面', texts: ['牛肉面', '', '晚饭'] });
+    assert.equal(dedup.rows.length, 1);
+  } finally {
+    close();
+  }
+});
+
 test('召回：默认只查当前平台，跨平台请求被降级并显式标注', async () => {
   const { memory, recall, close } = await fixture();
   try {

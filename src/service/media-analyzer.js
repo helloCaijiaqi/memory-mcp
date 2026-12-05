@@ -33,7 +33,7 @@ const SYSTEM_PROMPT = '你是图片内容描述器。只输出 JSON：{"desc":"�
 
 const VIDEO_SYSTEM_PROMPT = '你是视频内容描述器。只输出 JSON：{"desc":"不超过60字的中文内容描述（含主体与事件）","tags":["2到5个简短标签"]}，不要输出其他任何内容。';
 
-function extractJson(text) {
+export function extractJson(text) {
   const match = /\{[\s\S]*\}/.exec(String(text ?? ''));
   if (!match) return null;
   try {
@@ -44,7 +44,7 @@ function extractJson(text) {
   }
 }
 
-export function createMediaAnalyzer({ store, service, llm, config = {}, logger = () => {} } = {}) {
+export function createMediaAnalyzer({ store, service, llm, identity, config = {}, logger = () => {} } = {}) {
   if (!service) throw new Error('createMediaAnalyzer 需要 mediaService');
   const cfg = { ...DEFAULT_MEDIA_ANALYZER_CONFIG, ...config };
   let timer = null;
@@ -171,7 +171,9 @@ export function createMediaAnalyzer({ store, service, llm, config = {}, logger =
         prompt: '描述这张图片的内容。',
         imageBase64: img.base64,
         mime: img.mime,
-        maxTokens: 200,
+        // 600（2026-12-05）：200 输出预算下 desc 截断/信息量不足（误识别的图片连
+        // 特征都漏），提高预算让描述完整——身份比对与召回都吃 desc 的信息量。
+        maxTokens: 600,
         ...(visionSource ? { source: String(visionSource), refresh: true } : {}),
       });
       // adapter.vision 返回 {text, source}|null（兼容裸字符串=旧 LLM 直通形态）
@@ -193,8 +195,61 @@ export function createMediaAnalyzer({ store, service, llm, config = {}, logger =
       const stickerLike = (shortSide != null && shortSide <= 240 && bytes > 0 && bytes <= 400 * 1024)
         || /表情|表情包|梗图|贴纸|贴图|sticker|emoji/i.test(desc);
       if (stickerLike) tags.push('表情');
-      const row = service.updateDesc(asset.id, { desc, tags, status: 'ready', phash: ph?.hash, isSticker: stickerLike });
-      return { ok: Boolean(row && row.status === 'ready'), reason: row ? undefined : 'update-failed' };
+      // 身份比对（2026-12-03 身份特征体系；2026-12-04 语义判别路）：识别完成即自动跑。
+      // 词元/phash 只当**触发器**（loose 模式：overlap≥2 或 phash≤30 入候选）——真图措辞
+      // 稍变即掉线、泛词（卡通/蓝色）反而撞线误报，词元计数不做判定；触发器命中时调用
+      // judgeIdentity（LLM 语义比对 desc vs 身份基准），置信 ≥0.7 认定为身份确认（写
+      // identityRef + desc 附标注）；LLM 否决 → 不标注（滤掉误报）；judge 未装配/失败 →
+      // 回退词元行为（candidate 级才给疑似标注）。phash confirmed 分支不变。
+      let identityHit = null;
+      let identityHint = '';
+      if (identity && ph?.hash) {
+        try {
+          const sidPlatform = String(asset.sessionId ?? '').split(':')[0]?.toLowerCase();
+          // 人物信号兜底（2026-12-04 方案 A，embedding 暂缓）：desc 描写人物/角色时
+          // 全部身份都进语义判别（all=true）——召回交给判定层（judge 否决不像的），
+          // 修复词元不重合的掉线且不漏判。风景/截图等非人物图不触发。
+          const personSignal = /女孩|男生|女人|男人|少女|少年|人物|角色|女仆|穿着|身穿|戴着|头发|发色|瞳|动漫|卡通|动画|漫画|拟人|精灵|女巫|角色扮演|cos/i.test(desc);
+          const hit = identity.match({ platform: sidPlatform, phash: ph.hash, desc, tags, loose: true, all: personSignal });
+          if (hit.best?.verdict === 'confirmed') {
+            identityHit = hit.best;
+            identityHint = `（身份确认：${hit.best.identityId}，phash距离${hit.best.distance}）`;
+            service.updateDesc(asset.id, { identityRef: hit.best.identityId });
+            logger(`media-analyzer: 身份命中 ${asset.id} → ${hit.best.identityId}（distance=${hit.best.distance}）`);
+          } else if (hit.matches.length) {
+            let verdict = null;
+            try {
+              verdict = await identity.judgeIdentity({ desc, tags, candidates: hit.matches });
+            } catch (error) {
+              logger(`media-analyzer: 语义判别失败（回退词元标注）: ${error?.message ?? error}`);
+            }
+            const accepted = verdict?.matched && verdict.confidence >= 0.7 && verdict.identityId;
+            if (accepted) {
+              identityHit = { identityId: verdict.identityId, verdict: 'confirmed-semantic', confidence: verdict.confidence };
+              identityHint = `（身份确认：${verdict.identityId}，语义判别${verdict.reason ? '——' + verdict.reason : ''}）`;
+              service.updateDesc(asset.id, { identityRef: verdict.identityId });
+              logger(`media-analyzer: 语义确认 ${asset.id} → ${verdict.identityId}（confidence=${verdict.confidence}，${verdict.reason}）`);
+            } else if (verdict && verdict.matched === false) {
+              logger(`media-analyzer: 语义否决 ${asset.id}（${verdict.reason || '与基准不吻合'}）——不标注`);
+            } else {
+              // 回退：judge 未装配/失败 → 只对强候选（candidate：overlap≥3 或 phash≤12）给疑似标注
+              const strong = hit.matches.filter((m) => m.verdict === 'candidate').slice(0, 2);
+              if (strong.length) {
+                const names = strong
+                  .map((m) => `${m.identityId}(${m.overlap ? `特征词重叠${m.overlap}` : `phash距离${m.distance}`})`)
+                  .join('、');
+                identityHint = `（疑似身份：${names}——请对照 chat_self_look 的基准描述做语义定论）`;
+                logger(`media-analyzer: 身份候选 ${asset.id} → ${names}`);
+              }
+            }
+          }
+        } catch (error) {
+          logger(`media-analyzer: 身份比对失败（不阻塞）: ${error?.message ?? error}`);
+        }
+      }
+      const finalDesc = identityHint ? `${desc}${identityHint}` : desc;
+      const row = service.updateDesc(asset.id, { desc: finalDesc, tags, status: 'ready', phash: ph?.hash, isSticker: stickerLike });
+      return { ok: Boolean(row && row.status === 'ready'), reason: row ? undefined : 'update-failed', identity: identityHit?.identityId };
     }
     if (kind === 'voice') {
       // 专职 ASR：转写文本即内容本体——desc 截 maxDescChars，全文进 textContent。

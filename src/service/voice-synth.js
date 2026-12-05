@@ -109,7 +109,7 @@ export function createVoiceSynthWorker({
         return {
           ok: false,
           reason: ref?.reason ?? 'no-reference',
-          note: '参考音频解析失败：用 chat_voice_bank_list 查看可用角色与情绪集，或在 audios/[角色]/config.json 登记',
+          note: '参考音频解析失败：用 chat_voice_bank_list 查看可用角色与情绪集，或在 roles/[角色]/audio/config.json 登记',
         };
       }
       const mediaId = `ma_${crypto.randomBytes(6).toString('hex')}`;

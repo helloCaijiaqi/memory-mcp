@@ -135,14 +135,20 @@ export function createMemoryCollection({ db, usable, writable, prepare }) {
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const text = String(opts.text ?? '').trim();
+    // FTS 主路是否已尝试（策略透传语义：主路 0 行且 LIKE 未救回 → 如实报 fts5）。
+    let ftsAttempted = false;
 
     if (text && ftsQueryable(text)) {
+      ftsAttempted = true;
       try {
         const sql = `SELECT m.* FROM memory_fts JOIN memory AS m ON m.id = memory_fts.id
                      WHERE memory_fts.content MATCH ? ${where.length ? `AND ${where.join(' AND ')}` : ''}
                      ORDER BY bm25(memory_fts) LIMIT ?`;
         const rows = db.prepare(sql).all(ftsPhrase(text), ...params, limit);
-        return { rows: rows.map(memoryFromRow), strategy: 'fts5' };
+        // FTS 短语 0 命中落 LIKE 兜底（2026-12-05）：trigram 短语匹配要求整串在内容里
+        // 连续出现——整句/长查询（「我晚饭喜欢吃什么」）几乎不可能连续命中，0 行直接
+        // 返回会静默丢失 LIKE 可命中的记录（「喜欢吃牛肉面」含子串「喜欢吃」）。
+        if (rows.length > 0) return { rows: rows.map(memoryFromRow), strategy: 'fts5' };
       } catch {
         // FTS 语法问题或索引损坏：不能让查询直接失败，落到 LIKE 继续。
       }
@@ -171,7 +177,11 @@ export function createMemoryCollection({ db, usable, writable, prepare }) {
       !stable && !recent && typeof opts.scoreOf === 'function'
         ? rows.sort((a, b) => opts.scoreOf(b) - opts.scoreOf(a))
         : rows;
-    return { rows: sorted.slice(0, limit), strategy: text ? 'like' : 'scan' };
+    // 策略透传（2026-12-05 兜底语义修正）：LIKE 真找到内容才报 like；FTS 主路已走
+    // 且 LIKE 未救回时报 fts5（走了索引、无命中）——空表场景不能再把策略污染成 like
+    //（recall 层 worstStrategy 取最保守，会连带 memory 命中 fts5 也被压成 like）。
+    const strategy = !text ? 'scan' : ftsAttempted && sorted.length === 0 ? 'fts5' : 'like';
+    return { rows: sorted.slice(0, limit), strategy };
   }
 
   /** 到期清理 + 容量淘汰。scoreOf 由上层（遗忘策略）注入，存储层不定义衰减语义。 */

@@ -112,14 +112,19 @@ export function createRawCollection({ db, usable, writable, prepare }) {
     const filters = buildWhere(opts, params);
     where.push(...filters);
     const text = String(opts.text ?? '').trim();
+    // FTS 主路是否已尝试（策略透传语义同 sqlite-memory：主路 0 行且 LIKE 未救回报 fts5）
+    let ftsAttempted = false;
 
     if (text && ftsQueryable(text)) {
+      ftsAttempted = true;
       try {
         const sql = `SELECT r.* FROM raw_fts JOIN raw_message AS r ON r.id = raw_fts.id
                      WHERE raw_fts.text MATCH ? ${where.length ? `AND ${where.join(' AND ')}` : ''}
                      ORDER BY bm25(raw_fts) LIMIT ?`;
         const rows = db.prepare(sql).all(ftsPhrase(text), ...params, limit);
-        return { rows: rows.map(rawFromRow), strategy: 'fts5' };
+        // FTS 短语 0 命中落 LIKE 兜底（2026-12-05）：与 sqlite-memory 同语义——整串
+        // 短语在原文里连续命中概率低（聊天原话措辞分散），0 行静默返回会丢可命中记录。
+        if (rows.length > 0) return { rows: rows.map(rawFromRow), strategy: 'fts5' };
       } catch {
         // FTS 语法/索引异常：落到 LIKE，不让查询失败。
       }
@@ -131,7 +136,9 @@ export function createRawCollection({ db, usable, writable, prepare }) {
     }
     const sql = `SELECT r.* FROM raw_message AS r ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
                  ORDER BY r.created_at ASC, r.id ASC LIMIT ?`;
-    return { rows: db.prepare(sql).all(...params, limit).map(rawFromRow), strategy: text ? 'like' : 'scan' };
+    const rows = db.prepare(sql).all(...params, limit).map(rawFromRow);
+    const strategy = !text ? 'scan' : ftsAttempted && rows.length === 0 ? 'fts5' : 'like';
+    return { rows, strategy };
   }
 
   /**

@@ -216,10 +216,15 @@ export function createMediaService({ store, config = {}, repairPlaceholder = nul
   }
 
   // ---------- 描述回写（网关/DSH/media-analyzer 三方共用入口） ----------
-  function updateDesc(id, { desc, tags, textContent, status, phash, isSticker } = {}) {
+  function updateDesc(id, { desc, tags, textContent, status, phash, isSticker, identityRef } = {}) {
     const existing = m.get(String(id));
     if (!existing) return null;
     const next = { ...existing };
+    // identityRef（2026-12-03 身份特征体系）：身份比对命中后写回（角色关联）。
+    // 只允许合法 id 形状；指向的身份可以随后被 identity-service 侧校验/更正。
+    if (typeof identityRef === 'string' && /^[\w\u4e00-\u9fa5-]{1,128}$/.test(identityRef.trim())) {
+      next.identityRef = identityRef.trim();
+    }
     if (typeof desc === 'string' && desc.trim()) {
       const clean = sanitizeDescInput(desc);
       next.desc = clean.desc.trim().slice(0, cfg.maxDescChars);

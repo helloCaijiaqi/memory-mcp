@@ -112,6 +112,25 @@ test('收藏豁免：favorited=1 超龄资产不清退（文件+记录永久保�
   } finally { close(); }
 });
 
+test('identityRef 不豁免（2026-12-04 口径）：带身份标记的超龄资产照常清退', async () => {
+  const { store, media, retention, mediaDir, close } = await open();
+  try {
+    const file = makeImage(mediaDir, 'idref.png');
+    await media.ensureAssets({
+      sessionId: sessionKey(),
+      media: [{ id: 'ma_cafeface0009', kind: 'image', fileRef: file, createdAt: Date.now() - 60 * 86400_000 }],
+    });
+    // 超龄 + confirmed 身份命中标记（模拟 media-analyzer updateDesc 写回）
+    const staleRow = media.get('ma_cafeface0009');
+    store.media.put({ ...staleRow, updatedAt: Date.now() - 60 * 86400_000, status: 'ready', desc: '鲸鱼娘在比剪刀手', identityRef: 'self_鲸鱼娘' });
+    assert.equal(media.get('ma_cafeface0009').identityRef, 'self_鲸鱼娘', 'identityRef 归一化透传落库');
+    const result = await retention.runOnce();
+    assert.equal(result.retired, 1, '身份关联资产不豁免——超龄照清');
+    assert.equal(media.get('ma_cafeface0009'), null, '记录已清退');
+    assert.ok(!fs.existsSync(file), '源文件已删');
+  } finally { close(); }
+});
+
 test('ready 隐式豁免移除：未收藏 ready 超龄 → 清退 + 描述封存进 raw/摘要', async () => {
   const { store, media, retention, mediaDir, close } = await open();
   try {

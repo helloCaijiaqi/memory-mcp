@@ -9,13 +9,29 @@
 //   - 非回环来源直接 403（防止被端口转发暴露到局域网）
 //   - 除 /api/health 外都要带本地令牌
 import http from 'node:http';
+import fs from 'node:fs';
+// 别名 nodePath：server handler 里有局部 `const path = url.pathname`（既有命名，
+// 改动面大），模块级 path 必须避开这个名字——否则 serveStatic 拿到的是字符串。
+import nodePath from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
 
 // 健康检查要报版本号：直接读包自身的 package.json，避免再维护一份常量。
 const PKG_VERSION = createRequire(import.meta.url)('../package.json').version ?? '0.0.0';
+// 角色卡管理页静态资源（2026-12-04 rolecard-mcp 并入 memory）。
+const PUBLIC_DIR = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), '../public');
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+// 与 executor 表 admin_write 同口径：管理页写路径校验不丢。
+const ROLE_NAME_RE = /^[\w\u4e00-\u9fa5-]{1,64}$/;
+const MAX_ROLE_CHARS = 200_000;
+const MIME_BY_EXT = new Map([
+  ['.html', 'text/html; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+]);
 
 /**
  * 错误 → (状态码, 错误码)。
@@ -78,6 +94,21 @@ async function readRawBody(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** 静态文件读出并写回（管理页资源）；文件不存在返回 false 由调用方 404。 */
+function serveStatic(res, file) {
+  try {
+    const body = fs.readFileSync(file);
+    res.writeHead(200, {
+      'content-type': MIME_BY_EXT.get(nodePath.extname(file)) ?? 'application/octet-stream',
+      'cache-control': 'no-store',
+    });
+    res.end(body);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createHttpApi({
   memory,
   slang,
@@ -90,6 +121,11 @@ export function createHttpApi({
   profile,
   guard,
   info,
+  identity,
+  // 角色卡模块（2026-12-04 rolecard-mcp 并入 memory）：操作员面 + /admin 管理页。
+  roleService,
+  // 异步作业查询面（2026-12-05 job-runner）：GET /admin/api/jobs[/id]。
+  jobs = null,
   token,
   // 网关 V2 接入面（createGatewayV1 产物）：/v1/tools/call（tool.call 唯一信封）。
   // 未传 = 端点不存在（404），桥接与 DSH 的既有路径不受影响。
@@ -103,6 +139,8 @@ export function createHttpApi({
 } = {}) {
   const log = logger ?? (() => {});
   const startedAt = Date.now();
+  // Host 校验拒绝日志节流（rebinding 探测往往高频轮询，10s 一条保留取证线索）。
+  let lastHostWarnAt = 0;
   // 未装配的服务在路由里显式报错：静默 404 会让人以为「这条路由不存在」，排查会跑错方向。
   const need = (name, service) => {
     if (!service) throw new Error(`${name} 服务未装配（检查 server.mjs 的装配）`);
@@ -138,12 +176,38 @@ export function createHttpApi({
   // （贴纸尺寸图 base64 约 0.4MB，1MB body 上限内）；纯检索不消耗识图配额。
   ['/api/sticker/find', (args) => media.stickerFind(args)],
     ] : []),
+    // 身份特征层（2026-12-03）：特征文件 CRUD/激活/比对/图集 enroll（identity 缺席时整组不注册）。
+    // register 幂等合并；self 身份 protected 恒真、remove 拒删（E_PROTECTED）。
+    ...(identity ? [
+      ['/api/identity/register', (args) => identity.register(args)],
+      ['/api/identity/activate', (args) => identity.activate(args)],
+      ['/api/identity/current', (args) => identity.currentIdentity(args.platform)],
+      ['/api/identity/list', (args) => identity.list(args.platform, args)],
+      ['/api/identity/get', (args) => identity.get(args.platform, args.identityId)],
+      ['/api/identity/match', (args) => identity.match(args)],
+      ['/api/identity/remove', (args) => identity.remove(args.platform, args.identityId)],
+      ['/api/identity/add-phashes', (args) => identity.addPhashes(args.platform, args.identityId, args.phashes)],
+      ['/api/identity/enroll-folder', (args) => identity.enrollFromFolder(args)],
+      ['/api/identity/stats', () => identity.stats()],
+    ] : []),
     ['/api/blocks/render', (args) => {
       const memoryBlocks = memory.render({ sessionId: args.sessionId, maxChars: args.maxChars }).blocks;
       const slangBlocks = slang.render({ maxChars: args.slangMaxChars, includeCandidates: false }).blocks;
       return { blocks: [...memoryBlocks, ...slangBlocks] };
     }],
     ['/api/stats', () => ({ memory: memory.stats(), slang: slang.stats(), ...(info ?? {}) })],
+
+    // 角色卡操作员面（2026-12-04 rolecard-mcp 并入 memory）。原 /api/blocks/render
+    // 与 /api/stats 语义已被 memory 占用，人格渲染走 /api/role/render 新路径。
+    // setCurrent/clearCurrent 是状态变更：POST-only（防 GET 预取/浏览器 link 触发写）。
+    ...(roleService ? [
+      ['/api/roles', () => ({ roles: roleService.list(), current: roleService.current() })],
+      ['/api/role/get', (args) => roleService.get(args)],
+      ['/api/role/current', { post: true, handler: (args) => roleService.setCurrent(args) }],
+      ['/api/role/clear', { post: true, handler: () => roleService.clearCurrent() }],
+      ['/api/role/sections', (args) => ({ sections: roleService.sections(args) })],
+      ['/api/role/render', (args) => roleService.render(args)],
+    ] : []),
   ]);
 
   // 分层注入（V2）的接口：`MEMORY_LAYERS_V2=0` 时整组不注册。
@@ -191,6 +255,35 @@ export function createHttpApi({
         json(res, 403, { error: '仅允许本机回环访问' });
         return;
       }
+      // DNS rebinding 防护（2026-12-04 随角色卡管理页并入补齐，rolecard 同款）：
+      // 回环检查挡不住浏览器侧 rebind——域名先解析到外部 IP 再 rebind 到 127.0.0.1，
+      // remoteAddress 仍是回环但 Host 是攻击者域名，免认证的 /v1/bootstrap（吐 secret）
+      // 与 /admin/api/*（读写角色卡）会被远程读取。回环请求必须校验 Host 是本机名。
+      const reqHost = req.headers.host ?? '';
+      if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqHost)) {
+        if (Date.now() - lastHostWarnAt > 10_000) {
+          lastHostWarnAt = Date.now();
+          log(`[memory-mcp] Host 校验拒绝（疑似 DNS rebinding）：remote=${remote} host=${reqHost}`);
+        }
+        json(res, 403, { error: '仅允许本机回环访问' });
+        return;
+      }
+      // CSRF 防护（2026-12-05 审计 P2-4）：写方法且请求来自浏览器时校验同源——
+      // 浏览器跨站 fetch（no-prefetch 简单请求）必带 Origin/Sec-Fetch-Site，而
+      // 网关 HMAC 调用/脚本 curl 不带这些头 → 放行，零破坏。挡住免 token 的
+      // /admin/api POST/PUT（enroll-identity/reanalyze/角色卡）被恶意网页触发。
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        const fetchSite = req.headers['sec-fetch-site'];
+        if (fetchSite != null && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+          json(res, 403, { error: '跨站写请求被拒绝' });
+          return;
+        }
+        const origin = req.headers.origin;
+        if (origin != null && !/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(origin)) {
+          json(res, 403, { error: '跨站写请求被拒绝' });
+          return;
+        }
+      }
       const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
       // /v1/bootstrap（2026-11-29）：免认证连接自描述（memory-preset DSH 插件用）——
       // 必须在验签/令牌分支之前（调用方拿 secret 前无法签名）；回环守卫已在上层。
@@ -232,12 +325,149 @@ export function createHttpApi({
         });
         return;
       }
+      // ── 角色卡管理面（2026-12-04 rolecard-mcp 并入 memory）──────────────────
+      // 信任模型与 /v1/bootstrap 同级：全局回环 + Host 校验（上面）+ 单用户主机
+      // 本地可信——角色卡文件本就落盘可改，token 不额外挡本机管理页。
+      //   GET  /admin            → 单页 UI
+      //   GET  /admin/admin.js   → UI 逻辑
+      //   GET  /admin/admin.css  → UI 样式
+      //   GET  /admin/api/roles      → { roles, current }
+      //   GET  /admin/api/roles/:name → role.get
+      //   PUT  /admin/api/roles/:name → writeRole（name 正则 + content ≤200k）
+      if (path === '/admin' || path === '/admin/') {
+        if (serveStatic(res, nodePath.join(PUBLIC_DIR, 'admin', 'index.html'))) return;
+        json(res, 404, { error: '管理页未找到' });
+        return;
+      }
+      if (path === '/admin/admin.js' && req.method === 'GET') {
+        if (serveStatic(res, nodePath.join(PUBLIC_DIR, 'admin', 'admin.js'))) return;
+        json(res, 404, { error: 'admin.js 未找到' });
+        return;
+      }
+      if (path === '/admin/admin.css' && req.method === 'GET') {
+        if (serveStatic(res, nodePath.join(PUBLIC_DIR, 'admin', 'admin.css'))) return;
+        json(res, 404, { error: 'admin.css 未找到' });
+        return;
+      }
+      // 提炼身份（2026-12-04 管理页入口）：编排下沉 role-service.enrollIdentity——
+      // 这里只做 HTTP 面（方法校验/参数校验/错误映射），业务组装零复制。
+      const enrollMatch = roleService ? /^\/admin\/api\/roles\/([^/]+)\/enroll-identity$/.exec(path) : null;
+      if (enrollMatch) {
+        if (req.method !== 'POST') {
+          json(res, 405, { error: `不支持的方法：${req.method}（用 POST）` });
+          return;
+        }
+        const roleName = decodeURIComponent(enrollMatch[1]);
+        if (!ROLE_NAME_RE.test(roleName)) {
+          json(res, 400, { error: '角色名非法' });
+          return;
+        }
+        try {
+          const result = await roleService.enrollIdentity({ name: roleName });
+          json(res, 200, { ok: true, ...result });
+        } catch (error) {
+          json(res, 400, { error: `提炼失败：${error?.message ?? error}` });
+        }
+        return;
+      }
+      // 异步作业查询面（2026-12-05 job-runner）：save 等长任务的「提交→轮询确认」
+      // 节点运维入口。GET /admin/api/jobs（最近终态+在跑清单形状）/GET /admin/api/jobs/:id。
+      const jobsMatch = jobs ? /^\/admin\/api\/jobs(?:\/(job_[0-9a-f]+))?$/.exec(path) : null;
+      if (jobsMatch) {
+        if (req.method !== 'GET') {
+          json(res, 405, { error: `不支持的方法：${req.method}（用 GET）` });
+          return;
+        }
+        if (jobsMatch[1]) {
+          const job = jobs.status(jobsMatch[1]);
+          if (!job) json(res, 404, { ok: false, unknown: true, jobId: jobsMatch[1], note: '作业不存在/已裁剪/重启丢失' });
+          else {
+            // admin 面免 token（审计 P2-3）：name 含 sessionKey、payload 是 { sessionKey,
+            // count, partial }——响应剥掉会话标识，只留计数形状。网关面 chat_job_status
+            // 经 HMAC 鉴权不在此列，保持原样。
+            const { name, payload, ...rest } = job;
+            const jobType = String(name ?? '').split(':')[0] || 'job';
+            const safePayload = payload == null ? undefined : { ...payload, sessionKey: undefined };
+            json(res, 200, { ok: true, ...rest, name: jobType, payload: safePayload });
+          }
+          return;
+        }
+        json(res, 200, { ok: true, note: 'GET /admin/api/jobs/:id 查单个作业（jobId 由 chat_memory_save async 提交返回）；单作业查询面，列表面待作业量上来再定' });
+        return;
+      }
+      // 误识别重析（2026-12-05）：对指定媒体强制重跑识图——可选 source=llm 走主模型
+      // 高质量源（cloudflare 通道有幻觉：误识别画面元素 + 无 tags 产出），默认走常规
+      // 降级链。analyzeOne 无 ready 门控（重析覆写 desc/tags + 重跑身份比对）。
+      // 长操作 race 3s 先回执，分析继续跑完写库（与 gateway 超时降级同纪律）。
+      const reanalyzeMatch = mediaAnalyzer && media ? /^\/admin\/api\/media\/(ma_[0-9a-f]{12})\/reanalyze$/.exec(path) : null;
+      if (reanalyzeMatch) {
+        if (req.method !== 'POST') {
+          json(res, 405, { error: `不支持的方法：${req.method}（用 POST）` });
+          return;
+        }
+        const mediaId = reanalyzeMatch[1];
+        const body = await readBody(req);
+        const source = body?.source ? String(body.source) : '';
+        if (source && !['saucenao', 'cloudflare', 'huggingFace', 'llm'].includes(source)) {
+          json(res, 400, { error: 'source 仅支持 saucenao / cloudflare / huggingFace / llm' });
+          return;
+        }
+        const asset = media.get(mediaId);
+        if (!asset) {
+          json(res, 404, { error: `媒体不存在：${mediaId}` });
+          return;
+        }
+        let settled = false;
+        const timer = setTimeout(() => {
+          settled = true;
+          json(res, 202, { ok: true, mediaId, async: true, note: '重析已在后台进行，完成后写库（desc/tags/身份标注）' });
+        }, 3000);
+        try {
+          const result = await mediaAnalyzer.analyzeOne(asset, source ? { visionSource: source } : {});
+          clearTimeout(timer);
+          if (!settled) json(res, 200, { ok: true, ...result });
+        } catch (error) {
+          clearTimeout(timer);
+          if (!settled) json(res, 400, { error: `重析失败：${error?.message ?? error}` });
+        }
+        return;
+      }
+      const rolesMatch = roleService ? /^\/admin\/api\/roles(?:\/([^/]+))?$/.exec(path) : null;
+      if (rolesMatch) {
+        const roleName = rolesMatch[1] ? decodeURIComponent(rolesMatch[1]) : null;
+        if (req.method === 'GET' && !roleName) {
+          json(res, 200, { ok: true, roles: roleService.list(), current: roleService.current() });
+          return;
+        }
+        if (roleName && !ROLE_NAME_RE.test(roleName)) {
+          json(res, 400, { error: '角色名非法' });
+          return;
+        }
+        if (req.method === 'GET' && roleName) {
+          const detail = roleService.get({ name: roleName });
+          if (!detail) json(res, 404, { error: `角色不存在：${roleName}` });
+          else json(res, 200, { ok: true, ...detail });
+          return;
+        }
+        if (req.method === 'PUT' && roleName) {
+          const body = await readBody(req);
+          const content = body?.content;
+          if (typeof content !== 'string' || !content.trim() || content.length > MAX_ROLE_CHARS) {
+            json(res, 400, { error: 'content 非空且 ≤200000 字符' });
+            return;
+          }
+          json(res, 200, { ok: true, ...roleService.writeRole({ name: roleName, content }) });
+          return;
+        }
+        json(res, 405, { error: `不支持的方法：${req.method}` });
+        return;
+      }
       if (token && req.headers['x-mcp-token'] !== token && req.headers.authorization !== `Bearer ${token}`) {
         json(res, 401, { error: '缺少或错误的本地令牌' });
         return;
       }
-      const handler = routes.get(path);
-      if (!handler) {
+      const entry = routes.get(path);
+      if (!entry) {
         json(res, 404, { error: `未知路由：${path}` });
         return;
       }
@@ -245,8 +475,15 @@ export function createHttpApi({
         json(res, 405, { error: `不支持的方法：${req.method}` });
         return;
       }
+      // post-only 路由（2026-12-04 随角色卡操作员面引入）：状态变更（setCurrent/
+      // clearCurrent）不允许 GET 触发——浏览器 link 预取/img 加载会意外触发写。
+      const endpoint = typeof entry === 'function' ? { handler: entry } : entry;
+      if (endpoint.post && req.method !== 'POST') {
+        json(res, 405, { error: '该端点仅支持 POST（状态变更不可用 GET 触发）' });
+        return;
+      }
       const args = req.method === 'POST' ? await readBody(req) : Object.fromEntries(new URL(req.url ?? '/', 'http://127.0.0.1').searchParams);
-      json(res, 200, await handler(args));
+      json(res, 200, await endpoint.handler(args));
     } catch (error) {
       // 失败必须说清楚：桥接要靠这个错误决定降级还是报错给 AI，不能返回假成功。
       const { status, code } = classify(error);

@@ -32,7 +32,9 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url))
 const sourceDir = path.resolve(here, '..', 'dsh-plugin')
 const BUNDLE_NAME = 'memory-preset'
-const PLUGIN_FILE = 'memory-preset.mjs'
+// 双插件单 bundle（2026-12-04）：rolecard-persona（人格段）+ memory-preset（规范段）
+// 同 bundle 部署，patch.yml 双 entry 声明——一条安装命令物化齐。
+const PLUGIN_FILES = ['memory-preset.mjs', 'rolecard-persona.mjs']
 
 const log = (msg) => console.log(`[install:dsh-plugin] ${msg}`)
 
@@ -48,7 +50,7 @@ function main() {
   const planned = planMaterializeDir(pluginsDir)
   applyMaterializeDir(planned, { log })
   let copied = 0
-  for (const name of ['package.json', 'patch.yml', PLUGIN_FILE]) {
+  for (const name of ['package.json', 'patch.yml', ...PLUGIN_FILES]) {
     const written = copyFileIfChanged(path.join(sourceDir, name), path.join(pluginsDir, name))
     if (written) copied += 1
   }

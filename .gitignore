@@ -34,3 +34,6 @@ vision.config.json
 # 子服务运行时输出（stdout/stderr 重定向）
 subprocesses/*/run.out
 subprocesses/*/run.err
+
+# 角色卡运行资产（收到的聊天媒体 .in.gif / 音色 wav，大二进制不入库，与 audios/ 同纪律）
+roles/

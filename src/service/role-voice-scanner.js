@@ -1,25 +1,28 @@
 // role-voice-scanner：角色音色库目录扫描器（目录即数据库，2026-11-26 取代 voice-bank.js）
-// 布局：C:\memory-mcp\audios\ 下每个角色一个文件夹，夹内 config.json + 情绪音频：
-//   audios/雪露/config.json = { id, nameEn, nameZh, aliases, defaultEmotion, audios:[{file, emotion, promptText}] }
-//   audios/雪露/平静.wav     = 参考音频本体（GPT-SoVITS 克隆用）
+// 布局（2026-12-04 迁入角色卡文件夹）：roles/<角色>/audio/ 下 config.json + 情绪音频，
+// 与 img/ 图集同构——角色卡文件夹是角色资产唯一家：
+//   roles/雪露/audio/config.json = { id, nameEn, nameZh, aliases, defaultEmotion, audios:[{file, emotion, promptText}] }
+//   roles/雪露/audio/平静.wav     = 参考音频本体（GPT-SoVITS 克隆用）
 // 职责：
-//   - scan：扫 audios 根目录全部角色夹的 config.json（mtime 指纹缓存，变了才重扫）；
+//   - scan：扫 roles 根目录全部角色夹的 audio/config.json（mtime 指纹缓存，变了才重扫；
+//     无 audio 夹的角色卡自动跳过）；
 //   - resolve：LLM 传 role/emotion（或人设关键词自动匹配角色）→ 参考音频绝对路径 + prompt 文本；
 //     情绪不在声明集 → 回落角色 defaultEmotion → 再回落「平静」→ 任一可用情绪；
-//   - promote：把听到的语音（inbox 暂存区）归档为角色参考音频（写角色夹 + 原子更新 config.json；
-//     新角色自动建夹，id 缺省取夹名）；
+//   - promote：把听到的语音（inbox 暂存区）归档为角色参考音频（写角色 audio 夹 + 原子更新
+//     config.json；新角色自动建夹，id 缺省取夹名）；
 //   - pruneInbox/pruneOut：运行时区超龄自动清理（inbox 3 天可归档窗口；out 合成产物
 //     7 天窗口——发完即无用；收藏文件按 mediaId 反查豁免，isFavorited 由装配注入）。
-// 配置/运行时分离：voiceDir（配置区，只有角色夹）/ inboxDir、outDir（运行时区）由装配
+// 配置/运行时分离：voiceDir（配置区根，即 roles/）/ inboxDir、outDir（运行时区）由装配
 // 各自独立传入，互不派生——配置区永远不混运行时文件。
 import fs from 'node:fs';
 import path from 'node:path';
 
-const RESERVED_DIRS = new Set(['inbox', 'out']); // audios 根保留目录名（运行时区），扫描角色夹时跳过
+const RESERVED_DIRS = new Set(['inbox', 'out']); // 保留目录名（历史 audios 布局的运行时区），扫描角色夹时跳过
 const ROLE_CONFIG = 'config.json';
+const VOICE_SUBDIR = 'audio'; // 角色夹内音色库子目录（2026-12-04 起与 img/ 同层）
 
 export function createRoleVoiceScanner({
-  voiceDir, // 配置区根目录（audios/）
+  voiceDir, // 配置区根目录（roles/，角色夹的 audio/ 子夹才是音色库）
   inboxDir, // 运行时区（2026-11-26 三区合一：media/qq/audio，收到语音暂存）
   outDir, // 运行时区（与 inboxDir 同目录；合成产物 ma_<id>.out.wav 落盘）
   config = {},
@@ -35,7 +38,7 @@ export function createRoleVoiceScanner({
   let cached = null; // [{ folder, id, nameEn, nameZh, aliases, defaultEmotion, audios }]
   let fingerprint = '';
 
-  /** 目录即数据库：扫 audios 根全部角色夹的 config.json；指纹（根 mtime+各夹 config mtime）不变直接用缓存 */
+  /** 目录即数据库：扫 roles 根全部角色夹的 audio/config.json；指纹（根 mtime+各夹 config mtime）不变直接用缓存 */
   function scan() {
     if (!voiceDir) return [];
     let fp = '';
@@ -45,8 +48,8 @@ export function createRoleVoiceScanner({
       for (const name of fs.readdirSync(voiceDir, { withFileTypes: true })) {
         if (!name.isDirectory() || RESERVED_DIRS.has(name.name)) continue;
         try {
-          parts.push(name.name, fs.statSync(path.join(voiceDir, name.name, ROLE_CONFIG)).mtimeMs);
-        } catch { /* 无 config.json 的夹：重扫时按缺角色处理 */ }
+          parts.push(name.name, fs.statSync(path.join(voiceDir, name.name, VOICE_SUBDIR, ROLE_CONFIG)).mtimeMs);
+        } catch { /* 无 audio/config.json 的角色夹：重扫时按缺角色处理 */ }
       }
       fp = parts.join('|');
       if (cached && fp === fingerprint) return cached;
@@ -59,12 +62,12 @@ export function createRoleVoiceScanner({
     try {
       for (const name of fs.readdirSync(voiceDir, { withFileTypes: true })) {
         if (!name.isDirectory() || RESERVED_DIRS.has(name.name)) continue;
-        const folderAbs = path.join(voiceDir, name.name);
+        const folderAbs = path.join(voiceDir, name.name, VOICE_SUBDIR);
         const cfgPath = path.join(folderAbs, ROLE_CONFIG);
         let parsed;
         try {
           parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        } catch { /* 无 config.json 或坏 JSON：跳过该夹 */ continue; }
+        } catch { /* 无 audio/config.json 或坏 JSON：跳过该夹 */ continue; }
         roles.push(normalizeRole(name.name, parsed));
       }
     } catch (err) {
@@ -237,7 +240,7 @@ export function createRoleVoiceScanner({
       if (!target) return { ok: false, reason: role ? 'role-not-found' : 'no-role-matched' };
       const picked = pickEmotion(target, emotion);
       if (!picked) return { ok: false, reason: 'no-emotion-ref' };
-      const refPath = path.join(voiceDir, target.folder, picked.file);
+      const refPath = path.join(voiceDir, target.folder, VOICE_SUBDIR, picked.file);
       if (!fs.existsSync(refPath)) {
         return { ok: false, reason: 'ref-file-missing', ref: picked.file };
       }
@@ -269,7 +272,7 @@ export function createRoleVoiceScanner({
       if (!folder) return { ok: false, reason: 'role-required' };
       if (!existing && roles.length >= cfg.maxRoles) return { ok: false, reason: 'role-limit' };
 
-      const folderAbs = path.join(voiceDir, folder);
+      const folderAbs = path.join(voiceDir, folder, VOICE_SUBDIR);
       fs.mkdirSync(folderAbs, { recursive: true });
       const safeEmotion = emotionName.replace(/[\\/:*?"<>|]/g, '') || '平静';
       let file = `${safeEmotion}.wav`;

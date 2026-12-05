@@ -35,6 +35,23 @@ test('[sqlite] v2 迁移：expires_at 部分索引存在，且只覆盖有 TTL �
   });
 });
 
+test('[sqlite] FTS 短语 0 命中落 LIKE 兜底：整句查询不再静默丢记录', async () => {
+  await withStore(async (store) => {
+    store.memory.put({ id: 'fb1', sessionId: SESSION, tier: 'long', kind: 'semantic', content: '398102999 喜欢吃牛肉面（晚饭/正餐偏好）' });
+    // 子串查询：FTS 短语直接命中（fts5 主路径不变）
+    const hit = store.memory.query({ sessionId: SESSION, text: '喜欢吃牛肉面' });
+    assert.equal(hit.strategy, 'fts5');
+    assert.equal(hit.rows.length, 1);
+    // 整句查询：FTS 短语 0 命中 → 必须落到 LIKE 分支（strategy=like，而不是以 fts5 空手而归）
+    const miss = store.memory.query({ sessionId: SESSION, text: '我晚饭喜欢吃什么好吃的面呢' });
+    assert.equal(miss.strategy, 'fts5', 'FTS 主路已走且 LIKE 未救回 → 如实报 fts5（不再假装走了子串路）');
+    // raw 侧同语义：append 后整句查询落到 LIKE 分支
+    store.raw.append({ id: 'r1', sessionId: SESSION, platform: 'qq', msgId: 'm1', senderId: '398102999', text: '是牛肉面', createdAt: Date.now() });
+    const rawHit = store.raw.query({ sessionId: SESSION, text: '我晚饭喜欢吃什么' });
+    assert.equal(rawHit.strategy, 'fts5', 'raw 同语义：主路 0 行且 LIKE 未救回报 fts5');
+  });
+});
+
 test('[sqlite] 迁移可重复执行：手动加过列/建过索引的库不炸', async () => {
   await withStore(async (store, dir) => {
     const { DatabaseSync } = await import('node:sqlite');

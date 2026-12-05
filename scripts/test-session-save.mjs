@@ -190,3 +190,44 @@ test('save：非法输入 fail-fast（空 messages / 缺 sessionKey / 全空文�
     close();
   }
 });
+
+
+test('save：LLM 失败窗口持久化——重启（新实例挂同一 pendingFile）后补写恢复（时滞修复锚点 C）', async () => {
+  const dir = fs.mkdtempSync(path.join(TMP_ROOT, "pending-"));
+  const pendingFile = path.join(dir, "pending.json");
+  // 实例 1：LLM 恒失败 → raw 落地 + pending 登记 + 落盘（旧实现纯内存，实例关闭即丢）
+  const store1 = await openStore({ dir: path.join(dir, "db1") });
+  const mkDeps = (store, llm) => {
+    const profile = createProfileService({ store, logger: () => {} });
+    const memory = createMemoryService({ store, profile });
+    const subject = createSubjectService({ store, logger: () => {} });
+    const relation = createRelationService({ store });
+    const guard = createRelationGuard({ store, relation, logger: () => {} });
+    const save = createSessionSave({
+      store, memory, subject, profile,
+      guard: { handleExtracted: (input) => guard.handleExtracted(input) },
+      llm,
+      config: { pendingFile },
+      logger: () => {},
+    });
+    return { save };
+  };
+  const badLlm = { enabled: true, complete: async () => { throw new Error("boom"); } };
+  const s1 = mkDeps(store1, badLlm);
+  await s1.save.save({ sessionKey: SESSION, messages: MESSAGES });
+  assert.ok(fs.existsSync(pendingFile), "LLM 失败窗口必须落盘");
+  const recorded = JSON.parse(fs.readFileSync(pendingFile, "utf8"));
+  assert.ok(Array.isArray(recorded) && recorded.length === 1, "1 个待补窗口");
+  assert.equal(recorded[0].sessionId, SESSION);
+  store1.close();
+  // 实例 2（模拟重启）：同一 pendingFile + 好 LLM——构造即恢复队列；重放 save 成功
+  // 后 drain 补写窗口 → 摘要落库、pendingFile 清空。
+  const store2 = await openStore({ dir: path.join(dir, "db1") });
+  const goodLlm = { enabled: true, complete: async () => JSON.stringify({ summary: "重启后补写出的摘要：用户喜欢牛肉面" }) };
+  const s2 = mkDeps(store2, goodLlm);
+  await s2.save.save({ sessionKey: SESSION, messages: MESSAGES });
+  const summaryRows = store2.memory.query({ sessionId: SESSION, text: "牛肉面", limit: 10 }).rows;
+  assert.ok(summaryRows.some((row) => String(row.content).includes("牛肉面")), "补写摘要落库（或重放直接摘要）");
+  assert.equal(fs.existsSync(pendingFile), false, "补写完成后 pendingFile 清空");
+  store2.close();
+});

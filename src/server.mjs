@@ -13,13 +13,18 @@ import { createFts5Backend, createRecallRouter, createVectorBackend } from './se
 import { createPlatformPolicy } from './service/platform-policy.js';
 import { createSlangService } from './service/slang-service.js';
 import { createMediaService } from './service/media-service.js';
-import { createMediaAnalyzer } from './service/media-analyzer.js';
+import { createIdentityService } from './service/identity-service.js';
+import { createRoleStore } from './service/role-store.js';
+import { createRoleService } from './service/role-service.js';
+import { roleBaseDesc, roleFeatureTags } from './service/role-card.js';
+import { createMediaAnalyzer, extractJson } from './service/media-analyzer.js';
 import { createMediaRetention } from './service/media-retention.js';
 import { createGatewayAuth, createGatewayV1 } from './service/gateway-v1.js';
 import { createGatewayWatcher } from './gateway-watch.js';
 import { createProfileService } from './service/profile-service.js';
 import { createSubjectService } from './service/subject-service.js';
 import { createSessionSave } from './service/session-save.js';
+import { createJobRunner } from './service/job-runner.js';
 import { createRelationGuard } from './service/relation-guard.js';
 import { createLlmProvider } from './llm-provider.js';
 import { loadEnvFile } from './load-env.js';
@@ -288,10 +293,116 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
     repairPlaceholder: (id, retiredText) =>
       mediaRetention.repairPlaceholderBatch(store, [id], retiredText ?? undefined, log),
   });
+  // 身份特征层（2026-12-03 身份特征体系）：特征文件存 <mediaDir>/<platform>/role/，
+  // vision 通道复用 mediaLlm（与媒体兜底队列同源，vision key 未配置时只抽 phash）。
+  // gateway 代发 register|activate（rolecard 注册/切换）；画像/媒体层经 identityRef 互链。
+  // 装配先于 mediaAnalyzer：analyzer 识图完成后自动跑身份比对（phash confirmed → 角色关联）。
+  const identity = createIdentityService({
+    mediaDir: path.join(cfg.stateDir, 'media'),
+    // self_ 身份按角色卡归档（2026-12-04 存储归一）：roles/<名>/identity/<platform>.json
+    rolesDir: path.join(PKG_ROOT, 'roles'),
+    vision: async ({ imageBase64, mime }) => {
+      const out = await mediaLlm.vision({
+        // tags 是身份比对文字路的关键输入（发色/服饰等外观词）——2026-12-04 排查发现
+        // maxTokens=200 时 60 字 desc + JSON 结构开销即耗尽配额，tags 字段被截断，
+        // 双路识图（enroll 特征库 / analyzer 资产侧）的 tags 全空 → 文字比对失效。
+        // prompt 同步要求外观判别要素（认人关键词正是 tags 的核心用途）。
+        system: '你是图片内容描述器。只输出 JSON：{"desc":"不超过60字的中文画面描述（含画面主体、发色/瞳色/服饰/头饰等外观特征与情绪）","tags":["2到5个简短标签（外观与主体词，如：蓝发、女仆装、呆毛）"]}，不要输出其他任何内容。',
+        prompt: '描述这张图片的内容。',
+        imageBase64,
+        mime,
+        maxTokens: 400,
+      });
+      const text = typeof out === 'string' ? out : out?.text;
+      if (!text) return { desc: '', tags: [] };
+      const parsed = extractJson(text);
+      return { desc: parsed?.desc ?? String(text).trim(), tags: Array.isArray(parsed?.tags) ? parsed.tags : [] };
+    },
+    // 图片描述 → 形象特征标签（enrollFromFolder 注入，2026-12-04）：主文本模型语义提炼
+    // ——从同批识图描述提取稳定外观特征（替代早期 2-gram 机械切分，句式模板噪音不可
+    // 自动去噪）。失败由 identity 侧容忍（回退通道标签），不阻塞 enroll。
+    refineTags: async ({ descs }) => {
+      const out = await mediaLlm.complete({
+        messages: [
+          { role: 'system', content: '你是形象特征提取器。输入是同一角色的一批图片描述，提炼该形象稳定的外观特征标签（发色/瞳色/发饰/服饰/头饰/配饰/体型/物种特征），忽略画面动作与背景。只输出 JSON：{"tags":["3到10个中文短标签，每个不超过8字，如：蓝色头发、白色女仆装"]}。' },
+          { role: 'user', content: descs.map((d, i) => `${i + 1}. ${d}`).join('\n') },
+        ],
+        // maxTokens 600：同 judge——推理模型思考链先耗预算，300 有截断风险
+        maxTokens: 600,
+      });
+      const text = typeof out === 'string' ? out : out?.text;
+      if (!text) return [];
+      const parsed = extractJson(text);
+      return Array.isArray(parsed?.tags) ? parsed.tags : [];
+    },
+    // 语义身份判别（judgeIdentity 注入，2026-12-04）：主文本模型把图片描述与候选身份
+    // 基准（baseDesc+featureTags+alias）做语义比对——词元计数只当触发器（真图措辞稍
+    // 变即掉线、泛词反而撞线误报），判定权在语义模型。失败由 analyzer 容忍回退。
+    judge: async ({ desc, tags, candidates }) => {
+      const out = await mediaLlm.complete({
+        messages: [
+          { role: 'system', content: '你是形象身份判别器。判断图片描述画的最可能是哪个候选角色的形象。判定规则：描述与某候选有 2 项及以上外观特征重合（发色/瞳色/配色/头饰/体型等），且没有排他性矛盾（物种完全不同、或明显是另一个知名角色）→ matched=true（这是同人二创容忍：服饰/场景/画风不同不算矛盾）；有排他性矛盾或重合不足 2 项 → matched=false。忽略画面动作、背景和图中文字。只输出一行 JSON，禁止输出任何其他文字：{"identityId":"候选 id 或 null","matched":true或false,"confidence":0到1小数,"reason":"一句话依据"}。示例：{"identityId":"self_示例","matched":true,"confidence":0.8,"reason":"蓝发与蓝白配色重合"}' },
+          { role: 'user', content: `图片描述：${desc}\n标签：${tags.join("、")}\n\n候选身份：\n${candidates.map((c, i) => `${i + 1}. ${c.identityId}（别名：${c.alias.join("、") || "无"}）\n基准：${c.baseDesc}\n特征标签：${c.featureTags.join("、") || "无"}`).join("\n\n")}` },
+        ],
+        // maxTokens 600（2026-12-04）：推理模型（deepseek v4 flash）的 reasoning_content
+        // 会先消耗输出预算——200 全被思考吃光导致 content 空、判别恒失败（实测）。
+        maxTokens: 600,
+      });
+      const text = typeof out === 'string' ? out : out?.text;
+      if (!text) return { identityId: null, matched: false, confidence: 0, reason: 'no-llm-output' };
+      const parsed = extractJson(text);
+      return {
+        identityId: typeof parsed?.identityId === 'string' && parsed.identityId ? parsed.identityId : null,
+        matched: parsed?.matched === true,
+        confidence: Number.isFinite(Number(parsed?.confidence)) ? Math.max(0, Math.min(1, Number(parsed.confidence))) : 0,
+        reason: String(parsed?.reason ?? '').slice(0, 80),
+      };
+    },
+    // 向量化（预留路，2026-12-04）：embedding 子配置缺省未启用 → mediaLlm.embed 返回
+    // null → 向量触发路静默跳过；服务商支持后 llm.config.json 加 embedding.model 即生效。
+    embed: (args) => mediaLlm.embed(args),
+    logger: log,
+  });
+
+  // 角色卡模块（2026-12-04 rolecard-mcp 并入 memory）：roles/ 文件夹与 state/
+  // current-role.json 同仓直读；切卡（chat_role_switch）内部直调 identity enroll，
+  // gateway 代发链退役。装配先于 gatewayInner/http-api（两处都要传 roleService）。
+  const roleStore = createRoleStore({
+    rolesDir: path.join(PKG_ROOT, 'roles'),
+    stateDir: cfg.stateDir,
+  });
+  const roleService = createRoleService({
+    store: roleStore,
+    // 身份提炼编排的装配连接点（2026-12-04 编排下沉）：role-service 持有触发点
+    // （切卡钩子 / 管理页按钮），卡面组装 + identity.enrollFromFolder 在这里注入——
+    // 服务间依赖只在装配层发生，role-service 不 import identity。
+    enroll: async (card) => {
+      const result = await identity.enrollFromFolder({
+        platform: 'qq', // 单文件多平台共用：enroll 一次即全平台生效（persist 写穿）
+        identityId: `self_${card.name}`,
+        kind: 'self',
+        alias: [card.name],
+        baseDesc: roleBaseDesc(card.content),
+        featureTags: roleFeatureTags(card.content),
+        voiceRole: card.name,
+        folder: card.imgFolder,
+      });
+      const data = identity.get('qq', `self_${card.name}`);
+      return {
+        identityId: `self_${card.name}`,
+        images: result?.images ?? 0,
+        withDesc: result?.withDesc ?? 0,
+        featureTags: data?.featureTags ?? [],
+        phashes: (data?.phashes ?? []).length,
+      };
+    },
+  });
+
   const mediaAnalyzer = createMediaAnalyzer({
     store,
     service: media,
     llm: mediaLlm,
+    identity,
     config: { voiceInboxDir: process.env.MEMORY_MCP_VOICE_RUNTIME_DIR || path.join(cfg.stateDir, 'media', 'qq', 'audio') },
     logger: log,
   });
@@ -302,8 +413,9 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
   // 依赖它（启动即跑一轮 prune，不能 late-binding 空引用）；无循环依赖。
   const mediaRetention = createMediaRetention({ store, media, config: cfg.mediaRetention ?? {}, logger: log });
   mediaRetention.start();
-  // 角色音色库（目录即数据库）：audios/[角色]/config.json + 情绪音频，扫描器带
-  // mtime 指纹缓存热加载。配置/运行时分离：配置区 audios/ 只放角色夹（固定资产）。
+  // 角色音色库（目录即数据库；2026-12-04 迁入角色卡文件夹）：roles/[角色]/audio/
+  // config.json + 情绪音频（与 img/ 图集同层——角色卡文件夹是角色资产唯一家），
+  // 扫描器带 mtime 指纹缓存热加载，无 audio 夹的角色卡自动跳过。
   // 运行时区三区合一（2026-11-26）：inbox（收到暂存）与 out（合成产物）并入
   // media/qq/audio 与 bridge 收媒体同目录共用，文件名分段 ma_<id>.<段>.<ext> 区分
   // 生命周期：.in 3 天归档窗口 / .out 7 天 / 无段名 30 天兜底；带段删除一律走
@@ -311,7 +423,7 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
   const voiceRuntimeDir = process.env.MEMORY_MCP_VOICE_RUNTIME_DIR
     || path.join(cfg.stateDir, 'media', 'qq', 'audio');
   const voiceBank = createRoleVoiceScanner({
-    voiceDir: path.resolve(PKG_ROOT, 'audios'),
+    voiceDir: path.join(PKG_ROOT, 'roles'),
     inboxDir: voiceRuntimeDir,
     outDir: voiceRuntimeDir,
     config: {
@@ -338,6 +450,12 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
   // SQLite 降级到 JSON 兜底时（无 subject_alias 集合）save 面缺席：gateway-v1 的
   // chat_memory_save 会按业务失败返回，网关缓冲退避重试——绝不在降级后端上假落地。
   const subject = store.subjectAlias ? createSubjectService({ store, logger: log }) : null;
+  // 通用异步作业管理器（2026-12-05）：save 内嵌 LLM 提炼（10~30s）撞网关 tool.call
+  // 8s 超时（日志实证 255 次失败）——长任务统一「提交→轮询确认」作业模式。save 是
+  // 首个用户（chat_memory_save async:true）；日志采集等后续长任务复用同一节点。
+  const jobs = subject
+    ? createJobRunner({ stateFile: path.join(cfg.stateDir, 'data', 'jobs.json'), logger: log })
+    : null;
   const sessionSave = subject
     ? createSessionSave({
       store,
@@ -357,6 +475,9 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
       llm,
       media,
       mediaAnalyzer,
+      // 摘要待补窗口队列持久化（2026-12-05 时滞修复锚点 C）：LLM 失败的窗口跨重启
+      // 仍可补写——重启不再永久丢失补写机会（实测 11 天时滞的成因之一）。
+      config: { pendingFile: path.join(cfg.stateDir, 'data', 'session-save-pending.json') },
       logger: log,
     })
     : null;
@@ -390,6 +511,8 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
         recall,
         subject,
         sessionSave,
+        // chat_memory_save async 作业模式 + chat_job_status 查询（2026-12-05）
+        jobs,
         media,
         // chat_image_describe 主动解析需要 analyzer 的 analyzeOne（媒体管道 v3）
         mediaAnalyzer,
@@ -399,6 +522,28 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
         voiceBank,
         // chat_vision_sources 识图源清单（model-hub supervisor，2026-11-26 换源重识）
         modelHub,
+        // chat_self_look / chat_identity_check / voiceRole 匹配（身份特征层，2026-12-03）
+        identity,
+        // chat_role_render/list/detail/switch（角色卡模块，2026-12-04 并入）
+        roleService,
+        // chat_memory_recall 查询扩展（2026-12-05）：问句整串子串检索几乎必败
+        // （「我晚饭喜欢吃什么」↔ 原文「是牛肉面」无词面交集）——主文本模型把问句
+        // 扩成 2-5 个检索词（同义/相关词），多词逐查合并。失败由 gateway 回退原句。
+        queryExpand: async (text) => {
+          const out = await mediaLlm.complete({
+            messages: [
+              { role: 'system', content: '你是记忆检索查询扩展器。把用户的提问改写成 2-5 个适合子串检索的中文关键词：保留原问题里的核心名词/动名词，补上同义词与相关词（如 晚饭→晚餐/吃饭），不要整句，不要解释。只输出一行 JSON：{"queries":["词1","词2"]}。示例：{"queries":["晚饭","晚餐","吃饭","喜欢吃"]}' },
+              { role: 'user', content: String(text).slice(0, 120) },
+            ],
+            // 600：推理模型思考链先耗预算（2026-12-04 judge 同因实测）
+            maxTokens: 600,
+          });
+          const raw = typeof out === 'string' ? out : out?.text;
+          if (!raw) return [];
+          const parsed = extractJson(raw);
+          const queries = Array.isArray(parsed?.queries) ? parsed.queries : [];
+          return queries.map((q) => String(q ?? '').trim()).filter((q) => q && q.length >= 2).slice(0, 5);
+        },
         logger: log,
       });
     } else {
@@ -506,23 +651,28 @@ export async function start({ env = process.env, stdio = true, http: withHttp = 
 
   const api = withHttp
     ? createHttpApi({
-        memory,
-        slang,
-        media,
-        mediaAnalyzer,
-        relation,
-        raw,
-        recall,
-        profile,
-        guard,
-        info,
-        token,
-        gateway,
-        host: cfg.host,
-        port: cfg.port,
-        layersV2: cfg.layersV2,
-        logger: log,
-      })
+      memory,
+      slang,
+      media,
+      mediaAnalyzer,
+      relation,
+      raw,
+      recall,
+      profile,
+      guard,
+      info,
+      identity,
+      // 角色卡模块（2026-12-04 rolecard-mcp 并入 memory）：操作员面 + /admin 管理页
+      roleService,
+      // 异步作业查询面（2026-12-05）：GET /admin/api/jobs[/id]——save 等长任务确认
+      jobs,
+      token,
+      gateway,
+      host: cfg.host,
+      port: cfg.port,
+      layersV2: cfg.layersV2,
+      logger: log,
+    })
     : null;
   // 端口抢不到（被别的实例占着、或无权限）**不能**拖死 stdio：
   // DSH 的工具面与端口无关，为一条 HTTP 旁路把进程整个退出，

@@ -24,6 +24,11 @@ export const DEFAULT_LLM_CONFIG = {
   // video 子配置（专职视频理解模型）：走 chat/completions 多模态 video_url
   // content（Qwen-VL 系生态形状）；不支持的服务端报错 → null → analyzer
   // 保持 pending。与 vision/audio 各配各的，互不借用。
+  // embedding 子配置（2026-12-04 认人漏斗第三层预留，暂未启用）：OpenAI 兼容
+  // POST {baseUrl}/embeddings；enabled && model 显式给出才启用（探测过当前网关
+  // 无 /embeddings 路由与 embedding 模型——能力就位，等服务商支持后 llm.config.json
+  // 加 embedding.model 即开启）。未配置 → embed() 返回 null。
+  embedding: null,
   video: null,
 };
 
@@ -61,6 +66,15 @@ export function createLlmProvider(config = {}) {
         libDir: String(block.libDir ?? '').trim(),
       }
     : null;
+  const embeddingCfg = subCfg(cfg.embedding);
+  const embeddingUsable = Boolean(
+    cfg.enabled
+    && embeddingCfg
+    && cfg.embedding?.enabled === true
+    && embeddingCfg.baseUrl
+    && embeddingCfg.apiKey
+    && embeddingCfg.model,
+  );
   const audioCfg = subCfg(cfg.audio);
   const videoCfg = subCfg(cfg.video);
   const audioUsable = Boolean(
@@ -91,6 +105,9 @@ export function createLlmProvider(config = {}) {
     },
     get videoEnabled() {
       return videoUsable;
+    },
+    get embeddingEnabled() {
+      return embeddingUsable;
     },
     config: cfg,
     /**
@@ -133,6 +150,40 @@ export function createLlmProvider(config = {}) {
      * image_url content 格式；不支持视觉的服务端会报错，返回 null（调用方降级
      * pending，不影响主链路——与 complete 同纪律）。
      */
+    /**
+     * 向量化（2026-12-04 认人漏斗第三层预留）：OpenAI 兼容 POST {baseUrl}/embeddings，
+     * input 数组 → 按序 float 向量数组。未配置/失败返回 null（调用方静默跳过向量
+     * 触发路，回退词元/phash 触发器——与 complete 同纪律，绝不阻塞主链路）。
+     */
+    async embed({ inputs = [] } = {}) {
+      if (!embeddingUsable || !inputs.length) return null;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(1000, embeddingCfg.timeoutMs));
+      try {
+        const res = await fetch(`${embeddingCfg.baseUrl.replace(/\/+$/, '')}/embeddings`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${embeddingCfg.apiKey}`,
+          },
+          body: JSON.stringify({ model: embeddingCfg.model, input: inputs }),
+          signal: controller.signal,
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        const rows = Array.isArray(data?.data) ? [...data.data] : [];
+        if (!rows.length) return null;
+        rows.sort((a, b) => (Number(a?.index) || 0) - (Number(b?.index) || 0));
+        const vectors = rows
+          .map((r) => (Array.isArray(r?.embedding) ? r.embedding.map((n) => Number(n)) : null))
+          .filter((v) => v && v.length && v.every((n) => Number.isFinite(n)));
+        return vectors.length === inputs.length ? vectors : null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     async vision({ system, prompt, imageBase64, mime = 'image/png', maxTokens = 300 } = {}) {
       if (!visionUsable || !imageBase64) return null;
       const controller = new AbortController();

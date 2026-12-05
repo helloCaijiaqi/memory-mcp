@@ -2,8 +2,12 @@
 // {sections, epoch}、工具路由、业务失败透传、nonce 防重放）。全离线：memory/recall 用假实现。
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { createGatewayAuth, createGatewayV1 } from '../src/service/gateway-v1.js';
+import { createJobRunner } from '../src/service/job-runner.js';
 import { createHttpApi } from '../src/http-api.js';
 
 const SECRET = 'gateway-shared-secret-0123456789';
@@ -52,10 +56,23 @@ const fakeRecall = {
     return { rows: [{ id: 'm1' }], text: '回忆正文', strategy: 'fts5', degraded: false };
   },
 };
+// 身份特征层 stub（2026-12-03）：只记录 enroll 降级走的是 register 还是 enrollFromFolder
+const fakeIdentity = {
+  calls: [],
+  async register(args) {
+    this.calls.push({ method: 'register', platform: args.platform, identityId: args.identityId });
+    return { ok: true, identityId: args.identityId, created: true };
+  },
+  async enrollFromFolder(args) {
+    this.calls.push({ method: 'enrollFromFolder', platform: args.platform, identityId: args.identityId });
+    return { ok: true, identityId: args.identityId, images: 2, withDesc: 1 };
+  },
+  currentIdentity() { return null; },
+};
 
-function post(port, path, { headers = {}, body = '' }) {
+function request(port, method, path, { headers = {}, body = '' }) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path, method: 'POST', headers }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method, headers }, (res) => {
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
@@ -68,6 +85,8 @@ function post(port, path, { headers = {}, body = '' }) {
     req.end();
   });
 }
+
+const post = (port, path, opts) => request(port, 'POST', path, opts);
 
 // decorator 形态的 tool.call：args 恒 {}，context.senderId 决定 identity 主体。
 const decoratorCallBody = JSON.stringify({
@@ -82,6 +101,7 @@ const gateway = createGatewayV1({
   auth: createGatewayAuth({ secret: SECRET, serviceId: REG_ID }),
   memory: fakeMemory,
   recall: fakeRecall,
+  identity: fakeIdentity,
   logger: () => {},
 });
 const api = createHttpApi({ memory: fakeMemory, recall: fakeRecall, token: 'local-tok', gateway, port: 0 });
@@ -225,6 +245,47 @@ try {
     assert.equal(res.status, 200);
     assert.equal(res.body.text, '回忆正文');
   });
+
+  await check('身份工具进 TOOL_MANIFEST；chat_identity_enroll 内部工具不进（AI 不可见）', async () => {
+    const res = await request(port, 'GET', '/v1/tools', {
+      headers: signRequest({ secret: SECRET, adapterId: REG_ID, body: '' }),
+    });
+    assert.equal(res.status, 200);
+    const names = (res.body.tools ?? []).map((t) => t.name);
+    assert.ok(names.includes('chat_self_look'), '照镜子进 AI 工具面');
+    assert.ok(names.includes('chat_identity_check'), '身份比对进 AI 工具面');
+    assert.ok(!names.includes('chat_identity_enroll'), 'enroll 是 gateway 代发内部工具，AI 不可见');
+  });
+
+  await check('tools/call：chat_identity_enroll 无 folder → 降级 register（纯文字基准）', async () => {
+    const body = JSON.stringify({
+      v: 1, callId: 'ie-1', tool: 'chat_identity_enroll',
+      args: { platform: 'qq', identityId: 'self_x', kind: 'self', alias: ['x'], baseDesc: '基准' },
+      sessionKey: 'qq:group:1',
+    });
+    const res = await post(port, '/v1/tools/call', { headers: signRequest({ secret: SECRET, adapterId: REG_ID, body }), body });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(fakeIdentity.calls.at(-1)?.method, 'register', '无图集必须降级 register');
+    assert.equal(fakeIdentity.calls.at(-1)?.identityId, 'self_x');
+  });
+
+  await check('tools/call：chat_identity_enroll 带 folder（存在目录）→ 走 enrollFromFolder', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-ie-'));
+    try {
+      const body = JSON.stringify({
+        v: 1, callId: 'ie-2', tool: 'chat_identity_enroll',
+        args: { platform: 'qq', identityId: 'self_y', folder: dir },
+        sessionKey: 'qq:group:1',
+      });
+      const res = await post(port, '/v1/tools/call', { headers: signRequest({ secret: SECRET, adapterId: REG_ID, body }), body });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.ok, true);
+      assert.equal(fakeIdentity.calls.at(-1)?.method, 'enrollFromFolder');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 } finally {
   await api.close();
 }
@@ -275,6 +336,78 @@ await check('rotate：换密钥不重置防重放 nonce 窗口', async () => {
   const replay = signRequest({ secret: 'rotated-shared-secret-0123456789', adapterId: REG_ID, body: decoratorCallBody, nonce });
   assert.equal((await gateway.handle({ path: '/v1/tools/call', headers: replay, rawBody: decoratorCallBody })).status, 401);
 });
+
+// ── chat_memory_save 异步唯一路径（2026-12-05 sync 分支移除）──────────────────
+{
+  let firstSaveJobId = null;
+  const saved = [];
+  const fakeSessionSave = {
+    save: async ({ sessionKey, messages, partial }) => {
+      saved.push({ sessionKey, count: messages.length, partial });
+      return { ok: true, saved: { raw: messages.length, summary: 1 } };
+    },
+  };
+  const saveJobs = createJobRunner({ stateFile: null, logger: () => {} });
+  const saveGateway = createGatewayV1({
+    auth: createGatewayAuth({ secret: SECRET, serviceId: REG_ID }),
+    memory: fakeMemory, recall: fakeRecall, identity: fakeIdentity,
+    sessionSave: fakeSessionSave, jobs: saveJobs, logger: () => {},
+  });
+  const saveApi = createHttpApi({ memory: fakeMemory, recall: fakeRecall, token: 'local-tok', gateway: saveGateway, port: 0 });
+  const { port: savePort } = await saveApi.listen();
+  const saveCall = (tool, args, callId = 'save-1') => {
+    const body = JSON.stringify({ v: 1, callId, tool, args, sessionKey: 'qq:group:save-test' });
+    return post(savePort, '/v1/tools/call', {
+      headers: signRequest({ secret: SECRET, adapterId: REG_ID, body }),
+      body,
+    });
+  };
+  try {
+    await check('save：无 async 参数 → 默认异步提交（sync 分支已移除，返回 jobId 形状）', async () => {
+      const res = await saveCall('chat_memory_save', {
+        messages: [{ msgId: 'm1', senderId: 'u1', name: '甲', text: '测试消息', createdAt: 1 }],
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.ok, true);
+      assert.equal(res.body.data.async, true);
+      assert.match(res.body.data.jobId, /^job_[0-9a-f]+$/);
+      assert.equal(res.body.data.accepted, 1);
+      firstSaveJobId = res.body.data.jobId;
+    });
+
+    await check('save：作业后台串行执行，chat_job_status 轮询到 done（result=落地计数）', async () => {
+      for (let i = 0; i < 50 && saved.length === 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].partial, false, 'partial 默认 false 透传');
+      const res = await saveCall('chat_job_status', { jobId: firstSaveJobId }, 'save-2');
+      assert.equal(res.status, 200);
+      assert.equal(res.body.data.state, 'done');
+      assert.equal(res.body.data.result.saved.raw, 1);
+    });
+
+    await check('save：jobs 未装配 → fail-fast 抛错（不静默丢缓冲）', async () => {
+      const gwNoJobs = createGatewayV1({
+        auth: createGatewayAuth({ secret: SECRET, serviceId: REG_ID }),
+        memory: fakeMemory, recall: fakeRecall, identity: fakeIdentity,
+        sessionSave: fakeSessionSave, logger: () => {},
+      });
+      const apiNoJobs = createHttpApi({ memory: fakeMemory, recall: fakeRecall, token: 'local-tok', gateway: gwNoJobs, port: 0 });
+      const { port: noJobsPort } = await apiNoJobs.listen();
+      try {
+        const body = JSON.stringify({ v: 1, callId: 'save-3', tool: 'chat_memory_save', args: { messages: [{ msgId: 'm2', text: 'x', createdAt: 1 }] }, sessionKey: 'qq:group:save-test' });
+        const res = await post(noJobsPort, '/v1/tools/call', {
+          headers: signRequest({ secret: SECRET, adapterId: REG_ID, body }),
+          body,
+        });
+        assert.ok(res.status >= 400 || res.body.ok === false, `应报错而非静默成功：status=${res.status} body=${JSON.stringify(res.body).slice(0, 120)}`);
+      } finally {
+        await apiNoJobs.close();
+      }
+    });
+  } finally {
+    await saveApi.close();
+  }
+}
 
 console.log(`\nℹ tests ${passed + failed}\nℹ pass ${passed}\nℹ fail ${failed}`);
 process.exitCode = failed > 0 ? 1 : 0;

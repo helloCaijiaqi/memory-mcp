@@ -178,3 +178,37 @@ test('ASR 服务 500 → transcribe 返回 null（旁路纪律，不抛错）', 
     server.close();
   }
 });
+
+
+test('embedding 未配置 → embeddingEnabled=false 且 embed() 返回 null（预留路静默降级）', async () => {
+  const llm = createLlmProvider({ enabled: true, baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-test', model: 'm' });
+  assert.equal(llm.embeddingEnabled, false);
+  const r = await llm.embed({ inputs: ['测试'] });
+  assert.equal(r, null, '未配置返回 null');
+});
+
+test('embedding 配置完整 → 走 /embeddings 用独立 model，按 index 排序回传向量', async () => {
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      assert.ok(req.url.endsWith('/embeddings'), '端点必须是 /embeddings');
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ data: [
+        { index: 1, embedding: [0.4, 0.5] },
+        { index: 0, embedding: [0.1, 0.2, 0.3] },
+      ] }));
+    });
+  });
+  const { url, close } = await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${server.address().port}/v1`, close: () => server.close() })));
+  try {
+    const llm = createLlmProvider({
+      enabled: true, baseUrl: url, apiKey: 'sk-test', model: 'm',
+      embedding: { enabled: true, model: 'embed-model', timeoutMs: 3000 },
+    });
+    assert.equal(llm.embeddingEnabled, true);
+    const vectors = await llm.embed({ inputs: ['一', '二'] });
+    assert.deepEqual(vectors, [[0.1, 0.2, 0.3], [0.4, 0.5]], '按 index 排序且过滤非法向量');
+  } finally { close(); }
+});

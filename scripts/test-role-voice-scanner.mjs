@@ -12,18 +12,19 @@ import path from 'node:path';
 const { createRoleVoiceScanner } = await import('../src/service/role-voice-scanner.js');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'role-voice-'));
-const voiceDir = path.join(root, 'audios');
+// 2026-12-04 布局：voiceDir=roles 根，音色库在角色夹 audio/ 子夹（与 img/ 同层）
+const voiceDir = path.join(root, 'roles');
 const inboxDir = path.join(root, 'state', 'audio', 'inbox');
 fs.mkdirSync(inboxDir, { recursive: true });
 
 const wav = (n = 16) => Buffer.alloc(n, 0x7f);
 const writeCfg = (folder, cfg) => {
-  fs.mkdirSync(path.join(voiceDir, folder), { recursive: true });
-  fs.writeFileSync(path.join(voiceDir, folder, 'config.json'), JSON.stringify(cfg, null, 2) + '\n');
+  fs.mkdirSync(path.join(voiceDir, folder, 'audio'), { recursive: true });
+  fs.writeFileSync(path.join(voiceDir, folder, 'audio', 'config.json'), JSON.stringify(cfg, null, 2) + '\n');
 };
 const writeWav = (folder, file, buf = wav()) => {
-  fs.mkdirSync(path.join(voiceDir, folder), { recursive: true });
-  fs.writeFileSync(path.join(voiceDir, folder, file), buf);
+  fs.mkdirSync(path.join(voiceDir, folder, 'audio'), { recursive: true });
+  fs.writeFileSync(path.join(voiceDir, folder, 'audio', file), buf);
 };
 
 const logs = [];
@@ -74,7 +75,7 @@ assert.ok(xuelu.keywords.includes('雪露露'), 'keywords 含别名');
 {
   const byZh = scanner.resolve({ role: '雪露', emotion: '平静' });
   assert.ok(byZh.ok && byZh.role === '雪露', '中文名匹配');
-  assert.equal(byZh.refPath, path.join(voiceDir, '雪露', '平静.wav'), 'refPath 指角色夹');
+  assert.equal(byZh.refPath, path.join(voiceDir, '雪露', 'audio', '平静.wav'), 'refPath 指角色 audio 夹');
   assert.equal(byZh.promptText, '今天天气真好。', 'promptText 透传');
   const byAlias = scanner.resolve({ role: '雪露露' });
   assert.ok(byAlias.ok && byAlias.role === '雪露', '别名匹配');
@@ -102,13 +103,13 @@ assert.ok(xuelu.keywords.includes('雪露露'), 'keywords 含别名');
   fs.writeFileSync(src, wav(64));
   const r1 = scanner.promote({ sourcePath: src, role: '雪露', emotion: '开心', promptText: '好开心呀。' });
   assert.ok(r1.ok && r1.ref === '雪露/开心.wav', '归档落角色夹');
-  assert.ok(fs.existsSync(path.join(voiceDir, '雪露', '开心.wav')), '音频文件已复制');
-  const cfgOnDisk = JSON.parse(fs.readFileSync(path.join(voiceDir, '雪露', 'config.json'), 'utf8'));
+  assert.ok(fs.existsSync(path.join(voiceDir, '雪露', 'audio', '开心.wav')), '音频文件已复制');
+  const cfgOnDisk = JSON.parse(fs.readFileSync(path.join(voiceDir, '雪露', 'audio', 'config.json'), 'utf8'));
   assert.equal(cfgOnDisk.audios.find((a) => a.emotion === '开心').promptText, '好开心呀。', 'config.json 已写回');
   assert.equal(cfgOnDisk.id, 'snowluma', '既有 config.json 字段保留');
   const r2 = scanner.promote({ sourcePath: src, role: '雪露', emotion: '开心', promptText: '重录版。' });
   assert.ok(r2.ok && r2.ref === '雪露/开心-2.wav', '同情绪落 -n 序号');
-  const cfg2 = JSON.parse(fs.readFileSync(path.join(voiceDir, '雪露', 'config.json'), 'utf8'));
+  const cfg2 = JSON.parse(fs.readFileSync(path.join(voiceDir, '雪露', 'audio', 'config.json'), 'utf8'));
   const entries = cfg2.audios.filter((a) => a.emotion === '开心');
   assert.equal(entries.length, 1, '同情绪只保留一条登记');
   assert.equal(entries[0].file, '开心-2.wav', '登记指向新录音');
@@ -125,7 +126,7 @@ assert.ok(xuelu.keywords.includes('雪露露'), 'keywords 含别名');
   fs.writeFileSync(src, wav(32));
   const r = scanner.promote({ sourcePath: src, role: '阿紫', emotion: '平静', promptText: '你好呀。' });
   assert.ok(r.ok && r.ref === '阿紫/平静.wav', '新角色建夹归档');
-  const cfgOnDisk = JSON.parse(fs.readFileSync(path.join(voiceDir, '阿紫', 'config.json'), 'utf8'));
+  const cfgOnDisk = JSON.parse(fs.readFileSync(path.join(voiceDir, '阿紫', 'audio', 'config.json'), 'utf8'));
   assert.equal(cfgOnDisk.id, '阿紫', '新角色 id 缺省取夹名');
   assert.equal(cfgOnDisk.nameZh, '阿紫', 'nameZh 取角色名');
   assert.equal(cfgOnDisk.defaultEmotion, '平静', 'defaultEmotion 缺省平静');

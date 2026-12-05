@@ -225,6 +225,13 @@ export function normalizeMediaRow(row, { now = nowMs() } = {}) {
     // 收藏标识（v7 迁移回归，2026-11-26）：清退豁免唯一依据——豁免 retention 定时清退
     // 与 inbox/out prune 清扫；懒清退（源文件真缺失）不受豁免。
     favorited: row.favorited === true || row.favorited === 1,
+    // 身份关联标记（v9 迁移，2026-12-04 落库断点修复）：识图 confirmed 命中写回的身份 id
+    // （self_<名> / <平台唯一值_昵称>）。id 形状闸与 media-service 同款正则；非法值丢弃为
+    // null。注意：identityRef 不构成清退豁免（2026-12-04 口径——身份认知样本源是特征库）。
+    identityRef:
+      typeof row.identityRef === 'string' && /^[\w\u4e00-\u9fa5-]{1,128}$/.test(row.identityRef.trim())
+        ? row.identityRef.trim()
+        : null,
     createdAt: clampInt(row.createdAt, 0, Number.MAX_SAFE_INTEGER, now),
     // updatedAt 可覆盖（媒体管道 v2）：清退/修复场景按内容回写时间戳；常规登记不传即 now。
     updatedAt: row.updatedAt != null ? clampInt(row.updatedAt, 0, Number.MAX_SAFE_INTEGER, now) : now,

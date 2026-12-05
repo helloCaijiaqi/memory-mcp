@@ -23,7 +23,8 @@ async function fixture(backend = 'sqlite') {
 test('profile：白名单清洗 —— 越界字段丢弃、列表字段去重截断、null = 删除', async () => {
   const { profile, close } = await fixture();
   try {
-    assert.deepEqual([...PROFILE_FIELDS], ['personality', 'speakingStyle', 'catchphrases', 'taboos', 'relation']);
+    // identityRef（2026-12-03 身份特征体系）：指向身份特征文件的引用字段，进白名单
+    assert.deepEqual([...PROFILE_FIELDS], ['personality', 'speakingStyle', 'catchphrases', 'taboos', 'relation', 'identityRef']);
 
     const merged = profile.merge({
       sessionId: SESSION,
